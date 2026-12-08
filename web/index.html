@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>MinecraftVisor · mundos Bedrock</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2358b368'/%3E%3Cpath d='M6 21l10-6 10 6v5H6z' fill='%237a5230'/%3E%3Cpath d='M6 21l10-6 10 6-10 5z' fill='%232f6b3a'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="overlay"></canvas>
+
+<div id="hud" class="hidden">
+  <div id="hud-left" class="panel">
+    <div id="world-name">…</div>
+    <div id="coords">…</div>
+    <div id="stats">…</div>
+  </div>
+  <div id="hud-right" class="panel">
+    <select id="dim-select" title="Dimensión"></select>
+    <button id="btn-goto" title="Ir a coordenadas">Ir a…</button>
+    <button id="btn-settings" title="Ajustes">⚙</button>
+    <button id="btn-close" title="Cerrar mundo">✕</button>
+  </div>
+  <div id="crosshair">+</div>
+  <div id="goto-panel" class="panel floating hidden">
+    <input id="goto-x" placeholder="X" inputmode="numeric">
+    <input id="goto-y" placeholder="Y" inputmode="numeric">
+    <input id="goto-z" placeholder="Z" inputmode="numeric">
+    <button id="goto-go">Ir</button>
+  </div>
+  <div id="settings-panel" class="panel floating hidden">
+    <label>Distancia <input id="render-distance" type="range" min="2" max="12" value="6"><span id="render-distance-val">6</span></label>
+    <label>Velocidad <input id="move-speed" type="range" min="2" max="30" value="12"><span id="move-speed-val">12</span></label>
+    <label>Sensibilidad <input id="mouse-sens" type="range" min="5" max="30" value="10"><span id="mouse-sens-val">1.0</span></label>
+    <label class="check"><input id="invert-y" type="checkbox"> Invertir Y</label>
+    <label class="check"><input id="show-entities" type="checkbox" checked> Entidades</label>
+    <label class="check"><input id="show-fog" type="checkbox" checked> Niebla</label>
+    <button id="btn-snap">📷 Capturar vista</button>
+    <div class="hint">WASD mover · Ctrl correr · Espacio/Shift subir/bajar · flechas girar · R volver al spawn · rueda = velocidad · clic = capturar ratón</div>
+  </div>
+  <div id="touch-controls" class="hidden">
+    <div class="touch-move">
+      <button data-key="w">▲</button>
+      <div><button data-key="a">◀</button><button data-key="s">▼</button><button data-key="d">▶</button></div>
+    </div>
+    <div class="touch-vertical">
+      <button data-key=" ">⤒</button>
+      <button data-key="shift">⤓</button>
+    </div>
+  </div>
+</div>
+
+<div id="start" class="overlay">
+  <div class="start-card">
+    <h1>Minecraft<span>Visor</span></h1>
+    <p class="sub">Visor web de mundos Minecraft Bedrock</p>
+    <div class="tabs">
+      <button class="tab active" data-tab="world">Mundo</button>
+      <button class="tab" data-tab="seed">Semilla</button>
+    </div>
+    <div id="tab-world" class="tab-panel">
+      <label class="field">Carpeta del mundo o archivo .mcworld
+        <input id="world-path" placeholder="/ruta/al/mundo" spellcheck="false" autocomplete="off">
+      </label>
+      <div class="row">
+        <button id="btn-browse">Examinar…</button>
+        <button id="btn-open-world" class="primary">Abrir mundo</button>
+      </div>
+    </div>
+    <div id="tab-seed" class="tab-panel hidden">
+      <label class="field">Semilla
+        <input id="seed-input" placeholder="123456789" spellcheck="false" autocomplete="off">
+      </label>
+      <p class="note">La vista por semilla es una <b>vista previa procedural</b> determinista
+        (océanos, biomas, cuevas, árboles), no la generación exacta de Minecraft.
+        Para el mundo exacto abre su carpeta o su <code>.mcworld</code>.</p>
+      <button id="btn-open-seed" class="primary">Ver mundo</button>
+    </div>
+    <div id="browse" class="browse hidden">
+      <div class="browse-head"><button id="browse-up" title="Subir">↑</button><span id="browse-path"></span></div>
+      <ul id="browse-list"></ul>
+    </div>
+    <div id="start-error" class="error"></div>
+    <p class="foot">Servidor local en <span id="server-addr"></span> · Solo lectura: el visor nunca modifica el mundo.</p>
+  </div>
+</div>
+
+<div id="loading" class="hidden"><div class="spinner"></div><span id="loading-text">Cargando…</span></div>
+<div id="toast" class="hidden"></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

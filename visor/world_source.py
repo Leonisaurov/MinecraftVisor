@@ -1,0 +1,323 @@
+"""Fuente de chunks para un mundo Bedrock real (LevelDB).
+
+Reutiliza la librería ``mcbe_edit`` del proyecto MinecraftBedrockEditor:
+lectura LevelDB pura en Python, parseo de subchunks v8/v9 y NBT.
+
+La db se abre UNA vez en modo solo-lectura (sin verificación CRC de bloques:
+el visor solo muestra datos y valida estructura) y se consulta por clave;
+nunca se escribe nada sobre el mundo del usuario.
+"""
+from __future__ import annotations
+
+import base64
+import os
+import shutil
+import struct
+import sys
+import tempfile
+import zipfile
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+# ---------------------------------------------------------------- import path
+
+
+def ensure_editor_import() -> None:
+    """Localiza ``mcbe_edit`` (proyecto hermano) y lo deja importable."""
+    try:  # ya instalado / en PYTHONPATH
+        import mcbe_edit  # noqa: F401
+        return
+    except ImportError:
+        pass
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidates = []
+    env = os.environ.get("MCBE_EDIT_PATH")
+    if env:
+        candidates.append(env)
+    candidates.append(os.path.join(os.path.dirname(here), "MinecraftBedrockEditor"))
+    candidates.append(os.path.join(here, "vendor"))
+    for path in candidates:
+        if os.path.isdir(os.path.join(path, "mcbe_edit")):
+            sys.path.insert(0, path)
+            return
+    raise RuntimeError(
+        "no encuentro la librería mcbe_edit. Coloca MinecraftBedrockEditor "
+        "junto a este proyecto o define MCBE_EDIT_PATH=/ruta/al/repo"
+    )
+
+
+ensure_editor_import()
+
+from mcbe_edit.chunk import _get_index, parse_subchunk, subchunk_key  # noqa: E402
+from mcbe_edit.leveldat import read_leveldat  # noqa: E402
+from mcbe_edit.leveldb import open_readonly  # noqa: E402
+from mcbe_edit.nbt import parse_nbt_sequence, tag_to_python  # noqa: E402
+
+DIM_NAMES = {0: "Overworld", 1: "Nether", 2: "End"}
+SUBCHUNK_Y_RANGE = range(-4, 20)  # cubre Overworld (-64..319), Nether y End
+
+
+class WorldSource:
+    """Mundo Bedrock abierto en solo-lectura."""
+
+    mode = "world"
+
+    def __init__(self, path: str) -> None:
+        self._temp_dir: Optional[str] = None
+        self.path = self._resolve_dir(path)
+        self._closed = False
+        self.db = open_readonly(os.path.join(self.path, "db"),
+                                verify_checksums=False)
+        _header, root = read_leveldat(os.path.join(self.path, "level.dat"))
+        self.name = self._read_name(root)
+        self.spawn = self._spawn_from_leveldat(root)
+        seed_tag = root.get("RandomSeed")
+        self.seed = tag_to_python(seed_tag) if seed_tag is not None else None
+        self.version = self._version_from_leveldat(root)
+        self.chunks: Dict[int, Set[Tuple[int, int]]] = {0: set(), 1: set(), 2: set()}
+        self._index_chunks()
+        self.spawn = self._resolve_spawn(self.spawn)
+
+    # ---------------------------------------------------------------- setup
+    def _resolve_dir(self, path: str) -> str:
+        p = str(path)
+        if os.path.isfile(p) and p.lower().endswith(".mcworld"):
+            tmp = tempfile.mkdtemp(prefix="mcbe_visor_")
+            try:
+                with zipfile.ZipFile(p) as zf:
+                    zf.extractall(tmp)
+            except Exception:
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise
+            self._temp_dir = tmp
+            p = tmp
+        if not os.path.isdir(p):
+            raise ValueError(f"no existe el directorio del mundo: {p}")
+        if not os.path.isfile(os.path.join(p, "level.dat")):
+            raise ValueError(f"no es un mundo Bedrock válido (falta level.dat): {p}")
+        if not os.path.isdir(os.path.join(p, "db")):
+            raise ValueError(f"no es un mundo Bedrock válido (falta db/): {p}")
+        if not os.path.exists(os.path.join(p, "db", "CURRENT")):
+            raise ValueError(f"no es un mundo Bedrock válido (falta db/CURRENT): {p}")
+        return p
+
+    def _read_name(self, root) -> str:
+        txt = os.path.join(self.path, "levelname.txt")
+        if os.path.isfile(txt):
+            try:
+                with open(txt, encoding="utf-8") as fh:
+                    name = fh.read().strip()
+                if name:
+                    return name
+            except OSError:
+                pass
+        tag = root.get("LevelName")
+        name = str(tag.value).strip() if tag is not None else ""
+        return name or os.path.basename(self.path.rstrip("/")) or "mundo"
+
+    @staticmethod
+    def _spawn_from_leveldat(root) -> Dict[str, float]:
+        def num(key: str, default: float) -> float:
+            tag = root.get(key)
+            if tag is None:
+                return default
+            try:
+                return float(tag.value)
+            except (TypeError, ValueError):
+                return default
+
+        return {"x": num("SpawnX", 0), "y": num("SpawnY", 80), "z": num("SpawnZ", 0)}
+
+    @staticmethod
+    def _version_from_leveldat(root) -> Optional[str]:
+        for key in ("StorageVersion", "LastOpenedWithVersion", "MinimumCompatibleClientVersion"):
+            tag = root.get(key)
+            if tag is None:
+                continue
+            try:
+                value = tag_to_python(tag)
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(value, list) and value:
+                return ".".join(str(v) for v in value[:4])
+            if value not in (None, ""):
+                return str(value)
+        return None
+
+    def _index_chunks(self) -> None:
+        for key in self.db.keys():
+            if len(key) == 10 and key[8] == 0x2F:  # Overworld
+                cx, cz = struct.unpack("<ii", key[:8])
+                self.chunks[0].add((cx, cz))
+            elif len(key) == 14 and key[12] == 0x2F:  # Nether / End
+                cx, cz, dim = struct.unpack("<iii", key[:12])
+                if dim in self.chunks:
+                    self.chunks[dim].add((cx, cz))
+
+    def _surface_y(self, cx: int, cz: int, lx: int, lz: int) -> Optional[int]:
+        """Y del bloque sólido más alto de una columna (None si no hay datos)."""
+        for cy in range(19, -5, -1):
+            raw = self.db.get(subchunk_key(cx, cz, cy, 0))
+            if not raw:
+                continue
+            try:
+                parsed = parse_subchunk(raw)
+                storage = parsed["storages"][0]
+                palette = []
+                for entry in storage["palette"]:
+                    data = tag_to_python(entry)
+                    palette.append(str(data.get("name", "minecraft:air"))
+                                   if isinstance(data, dict) else "minecraft:air")
+                bits = int(storage["bits"])
+                words = storage["words"]
+                for ly in range(15, -1, -1):
+                    # Bedrock: índice = x·256 + z·16 + y (Y es la componente rápida)
+                    pos = lx * 256 + lz * 16 + ly
+                    idx = _get_index(words, bits, pos) if bits else 0
+                    name = palette[idx] if idx < len(palette) else "minecraft:air"
+                    if name not in ("minecraft:air", "minecraft:water",
+                                    "minecraft:flowing_water", "minecraft:cave_air"):
+                        return cy * 16 + ly
+            except Exception:  # noqa: BLE001
+                continue
+        return None
+
+    def _resolve_spawn(self, spawn: Dict[str, float]) -> Dict[str, float]:
+        x, y, z = spawn["x"], spawn["y"], spawn["z"]
+        if -60 <= y <= 315:
+            return spawn
+        # Bedrock usa 32767 cuando el spawn no está fijado: buscar superficie.
+        cx, cz = int(x // 16), int(z // 16)
+        if (cx, cz) not in self.chunks[0]:
+            coords = self.chunks[0]
+            if not coords:
+                return {"x": x, "y": 80.0, "z": z}
+            cx, cz = min(coords, key=lambda c: (c[0] - cx) ** 2 + (c[1] - cz) ** 2)
+            x = cx * 16 + 8.0
+            z = cz * 16 + 8.0
+        lx = int(x) & 15
+        lz = int(z) & 15
+        surface = self._surface_y(cx, cz, lx, lz)
+        return {"x": x, "y": float((surface if surface is not None else 62) + 1), "z": z}
+
+    # ---------------------------------------------------------------- api
+    def status(self) -> Dict[str, Any]:
+        dims = []
+        for dim, coords in self.chunks.items():
+            if not coords:
+                continue
+            xs = [c[0] for c in coords]
+            zs = [c[1] for c in coords]
+            dims.append({
+                "id": dim,
+                "name": DIM_NAMES.get(dim, f"Dim {dim}"),
+                "chunks": len(coords),
+                "bounds": {
+                    "minX": min(xs) * 16, "maxX": (max(xs) + 1) * 16,
+                    "minZ": min(zs) * 16, "maxZ": (max(zs) + 1) * 16,
+                },
+            })
+        return {
+            "mode": "world",
+            "world": self.name,
+            "path": self.path,
+            "seed": self.seed,
+            "version": self.version,
+            "spawn": self.spawn,
+            "dimensions": dims,
+        }
+
+    def has_chunk(self, cx: int, cz: int, dim: int = 0) -> bool:
+        return (cx, cz) in self.chunks.get(dim, set())
+
+    def chunk(self, cx: int, cz: int, dim: int = 0) -> Optional[Dict[str, Any]]:
+        sections: List[Dict[str, Any]] = []
+        for cy in SUBCHUNK_Y_RANGE:
+            raw = self.db.get(subchunk_key(cx, cz, cy, dim))
+            if not raw:
+                continue
+            try:
+                parsed = parse_subchunk(raw)
+            except Exception:  # subchunk corrupto: se omite, el resto sigue
+                continue
+            if not parsed.get("storages"):
+                continue
+            storage = parsed["storages"][0]  # capa principal
+            palette: List[Dict[str, Any]] = []
+            only_air = True
+            for entry in storage["palette"]:
+                data = tag_to_python(entry)
+                if not isinstance(data, dict):
+                    data = {"name": "minecraft:air"}
+                name = str(data.get("name", "minecraft:air"))
+                states = data.get("states") or {}
+                if isinstance(states, dict):
+                    states = {k: v for k, v in states.items() if v not in (None, "")}
+                else:
+                    states = {}
+                palette.append({"name": name, "states": states})
+                if name != "minecraft:air":
+                    only_air = False
+            if only_air:
+                continue
+            bits = int(storage["bits"])
+            words = storage["words"]
+            encoded = ""
+            if bits and words:
+                encoded = base64.b64encode(
+                    struct.pack(f"<{len(words)}I", *words)
+                ).decode("ascii")
+            sections.append({
+                "cy": cy,
+                "bits": bits,
+                "palette": palette,
+                "words": encoded,
+            })
+        if not sections:
+            return None
+        return {"x": cx, "z": cz, "dim": dim, "sections": sections}
+
+    def entities(self, dim: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Actores reales guardados en la db (animales, mobs, ítems...)."""
+        out: List[Dict[str, Any]] = []
+        for key, value in self.db.iterate(b"actorprefix"):
+            try:
+                tags, _err = parse_nbt_sequence(value, strict_tail=False)
+                if not tags:
+                    continue
+                data = tag_to_python(tags[0][1])
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(data, dict):
+                continue
+            pos = data.get("Pos")
+            ident = data.get("identifier") or data.get("id")
+            if not ident or not isinstance(pos, list) or len(pos) != 3:
+                continue
+            try:
+                x, y, z = (float(pos[0]), float(pos[1]), float(pos[2]))
+            except (TypeError, ValueError):
+                continue
+            entity_dim = data.get("Dimension")
+            if not isinstance(entity_dim, int):
+                entity_dim = None
+            if dim is not None and entity_dim is not None and entity_dim != dim:
+                continue
+            out.append({
+                "id": str(ident),
+                "x": x, "y": y, "z": z,
+                "dim": entity_dim,
+            })
+        out.sort(key=lambda e: (e["id"], e["x"], e["z"]))
+        return out
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.db.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if self._temp_dir:
+            shutil.rmtree(self._temp_dir, ignore_errors=True)
+            self._temp_dir = None
