@@ -1,6 +1,7 @@
 // MinecraftVisor · aplicación web
 import { Renderer } from './renderer.js';
 import { loadTextureAssets, atlasMeta } from './textures.js';
+import { PITCH_MAX, lookDelta, moveAxes, moveVector, moveSpeed, integrateMotion } from './camera.js';
 
 const $ = (id) => document.getElementById(id);
 const glCanvas = $('gl');
@@ -11,7 +12,8 @@ const state = {
   status: null,
   dim: 0,
   cam: { x: 0, y: 80, z: 0, yaw: 0, pitch: -0.3 },
-  speed: 12,
+  speed: 2,
+  sprintMult: 3,
   radius: 6,
   maxChunks: 220,
   keys: new Set(),
@@ -24,8 +26,12 @@ const state = {
   fog: true,
   running: false,
   lastT: 0,
+  lastDrewT: 0,
   fps: 60,
   resScale: 1,
+  resGood: 0,
+  resProbe: null,
+  resLocked: false,
   frames: 0,
   fpsT: 0,
   worker: null,
@@ -41,15 +47,34 @@ const state = {
   renderer: null,
   atlasImage: null,
   pointerLocked: false,
+  uploadQueue: [],
+  queued: new Set(),
+  frameMs: 16,
+  vel: [0, 0, 0],
+  fov: 70,
+  smooth: true,
+  fineAim: false,
+  zoom: false,
+  hudVisible: true,
+  suppressClick: false,
 };
 
 // ---------------------------------------------------------------- utilidades
-function toast(message) {
+function toast(message, ms = 3800) {
   const el = $('toast');
   el.textContent = message;
   el.classList.remove('hidden');
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => el.classList.add('hidden'), 3800);
+  toast._t = setTimeout(() => el.classList.add('hidden'), ms);
+}
+
+// Indicación discreta de captura del ratón: visible solo mientras el visor
+// corre y el cursor está libre (en táctil no tiene sentido).
+function updateLockHint() {
+  const hint = $('lock-hint');
+  if (!hint) return;
+  const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+  hint.classList.toggle('hidden', !state.running || state.pointerLocked || coarse);
 }
 
 function loading(on, text = 'Cargando…') {
@@ -62,6 +87,12 @@ function showStartError(message) {
 }
 
 function chunkKey(dim, cx, cz) { return dim + ':' + cx + ',' + cz; }
+
+// Tope de mallas dibujadas según la distancia pedida: con 220 fijo, subir el
+// radio a 12 no dibujaba más de lo que ya cabía en radio 6.
+function maxChunksForRadius(radius) {
+  return Math.min(520, 80 + radius * radius * 4);
+}
 
 function dimensionName(dim) {
   const found = (state.status?.dimensions || []).find((d) => d.id === dim);
@@ -94,6 +125,7 @@ async function initRenderer() {
   });
   state.renderer = new Renderer(glCanvas, null);
   state.renderer.setAtlas(state.atlasImage, atlasMeta());
+  state.resScale = state.renderer.resScale;
 }
 
 function bindStartUI() {
@@ -212,7 +244,7 @@ async function startViewer(status) {
   }
   state.status = status;
   $('start').classList.add('hidden');
-  $('hud').classList.remove('hidden');
+  $('hud').classList.toggle('hidden', !state.hudVisible);
   $('world-name').textContent = status.world || 'Mundo';
   document.title = (status.world || 'Mundo') + ' · MinecraftVisor';
 
@@ -243,6 +275,7 @@ async function startViewer(status) {
     requestAnimationFrame(loop);
   }
   resizeOverlay();
+  updateLockHint();
 }
 
 function switchDimension(dim) {
@@ -256,7 +289,9 @@ function resetChunks() {
   state.gen++;
   state.chunks.clear();
   state.pending.clear();
+  state.queued.clear();
   state.inflight = 0;
+  state.uploadQueue.length = 0;
   if (state.renderer) state.renderer.clear();
   for (const worker of state.workers) worker.postMessage({ type: 'clear', gen: state.gen });
   state.lastCx = null;
@@ -270,30 +305,31 @@ function workerCount() {
 
 function onWorkerMessage(msg) {
   if (msg.key && msg.gen !== undefined && msg.gen !== state.gen) return;
+  // libera la plaza del worker salvo que ya se hubiera liberado con 'queued'
+  const releaseSlot = (key) => {
+    if (key && state.queued.delete(key)) return;
+    state.inflight = Math.max(0, state.inflight - 1);
+  };
   if (msg.type === 'mesh') {
+    releaseSlot(msg.key);
     if (!state.renderer) return;
-    const meshData = (m) => (m && m.quads
-      ? {
-        vertices: new Uint32Array(m.vertices),
-        quads: m.quads,
-        indexType: m.it ? 'u32' : 'u16',
-      }
-      : null);
-    state.renderer.setChunk(msg.key, msg.cx, msg.cz,
-      meshData(msg.solid), meshData(msg.liquid), msg.minY, msg.maxY, msg.sec);
-    state.chunks.set(msg.key, { cx: msg.cx, cz: msg.cz, dim: msg.dim });
-    state.pending.delete(msg.key);
-    state.inflight--;
+    // La subida a GPU se reparte entre frames (processUploads): subir una
+    // ráfaga de mallas de golpe era la causa principal de los tirones.
+    state.uploadQueue.push(msg);
     state.scanT = 0; // rellena el pipeline cuanto antes
+  } else if (msg.type === 'queued') {
+    // el worker espera a un vecino: su plaza queda libre para pedir más
+    state.queued.add(msg.key);
+    state.inflight = Math.max(0, state.inflight - 1);
   } else if (msg.type === 'empty') {
     state.chunks.set(msg.key, { cx: msg.cx, cz: msg.cz, dim: msg.dim, empty: true });
     state.pending.delete(msg.key);
-    state.inflight--;
+    releaseSlot(msg.key);
   } else if (msg.type === 'error') {
     if (msg.key) {
       state.pending.delete(msg.key);
       state.chunks.delete(msg.key);
-      state.inflight--;
+      releaseSlot(msg.key);
     }
     toast('Error del mesher: ' + msg.message);
   }
@@ -328,6 +364,12 @@ async function loadEntities() {
   }
 }
 
+function dropChunk(key) {
+  state.chunks.delete(key);
+  state.renderer?.removeChunk(key);
+  for (const worker of state.workers) worker.postMessage({ type: 'remove', key });
+}
+
 function ensureChunks() {
   const cx = Math.floor(state.cam.x / 16);
   const cz = Math.floor(state.cam.z / 16);
@@ -337,44 +379,132 @@ function ensureChunks() {
   state.lastCz = cz;
   state.scanT = now;
   const radius = state.radius;
+  // primero se desalojan los lejanos: si no, el tope de chunks bloquea
+  // las peticiones nuevas durante un escaneo entero al ir rápido
+  for (const [key, entry] of state.chunks) {
+    if (Math.max(Math.abs(entry.cx - cx), Math.abs(entry.cz - cz)) > radius + 2) {
+      dropChunk(key);
+    }
+  }
+  // con el tope lleno, se sacrifica lo más lejano que ya quedó fuera del radio
+  // pedido en vez de dejar de pedir chunks cercanos
+  if (state.chunks.size + state.pending.size >= state.maxChunks) {
+    const candidates = [];
+    for (const [key, entry] of state.chunks) {
+      const d = Math.max(Math.abs(entry.cx - cx), Math.abs(entry.cz - cz));
+      if (d > radius) candidates.push([d, key]);
+    }
+    candidates.sort((a, b) => b[0] - a[0]);
+    for (const [, key] of candidates) {
+      if (state.chunks.size + state.pending.size < state.maxChunks) break;
+      dropChunk(key);
+    }
+  }
   const maxInflight = 8 * Math.max(1, state.workers.length);
-  // espiral: primero lo cercano
-  outer:
+  const offsets = spiralOffsets(radius);
+  const order = scanOrder(offsets);
+  for (let k = 0; k < order.length; k++) {
+    if (state.inflight >= maxInflight) break;
+    if (state.chunks.size + state.pending.size >= state.maxChunks) break;
+    const i = order[k];
+    const x = cx + offsets[i * 2], z = cz + offsets[i * 2 + 1];
+    const key = chunkKey(state.dim, x, z);
+    if (state.chunks.has(key) || state.pending.has(key)) continue;
+    fetchChunk(x, z, key, state.gen);
+  }
+}
+
+let spiralCache = { radius: -1, offsets: [] };
+function spiralOffsets(radius) {
+  if (spiralCache.radius === radius) return spiralCache.offsets;
+  const offsets = [];
   for (let r = 0; r <= radius; r++) {
     for (let dx = -r; dx <= r; dx++) {
       for (let dz = -r; dz <= r; dz++) {
         if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
-        const x = cx + dx, z = cz + dz;
-        const key = chunkKey(state.dim, x, z);
-        if (state.chunks.has(key) || state.pending.has(key)) continue;
-        fetchChunk(x, z, key, state.gen);
-        if (state.inflight >= maxInflight) break outer;
+        offsets.push(dx, dz);
       }
     }
   }
-  // descargar lejanos
-  for (const [key, entry] of state.chunks) {
-    if (Math.max(Math.abs(entry.cx - cx), Math.abs(entry.cz - cz)) > radius + 2) {
-      state.chunks.delete(key);
-      state.renderer?.removeChunk(key);
-      for (const worker of state.workers) worker.postMessage({ type: 'remove', key });
-    }
+  spiralCache = { radius, offsets };
+  return offsets;
+}
+
+// Orden de petición: lo cercano primero, pero penalizando lo que queda a la
+// espalda de la cámara (al volar se llena antes lo que se está mirando).
+let scanScores = new Float32Array(0);
+let scanIdx = new Int32Array(0);
+function scanOrder(offsets) {
+  const n = offsets.length >> 1;
+  if (scanScores.length !== n) {
+    scanScores = new Float32Array(n);
+    scanIdx = new Int32Array(n);
   }
+  const fx = Math.sin(state.cam.yaw);
+  const fz = -Math.cos(state.cam.yaw);
+  for (let i = 0; i < n; i++) {
+    const dx = offsets[i * 2], dz = offsets[i * 2 + 1];
+    const dist = Math.sqrt(dx * dx + dz * dz);
+    const ahead = dist ? (dx * fx + dz * fz) / dist : 1;
+    scanScores[i] = dist - ahead * 2.5;
+    scanIdx[i] = i;
+  }
+  return scanIdx.sort((a, b) => scanScores[a] - scanScores[b]);
+}
+
+// Sube mallas a la GPU con un presupuesto por frame: el resto espera al
+// siguiente. El presupuesto se adapta al ritmo real (más margen si los frames
+// ya son largos, menos si van a 60 fps) para no añadir tirones.
+function processUploads() {
+  const queue = state.uploadQueue;
+  if (!queue.length || !state.renderer) return;
+  const t0 = performance.now();
+  const budget = Math.max(2, Math.min(8, state.frameMs * 0.15));
+  const meshData = (m, secQuads) => (m && m.quads
+    ? {
+      vertices: new Uint32Array(m.vertices),
+      quads: m.quads,
+      cutout: m.cutout || 0,
+      secQuads: secQuads ? new Uint32Array(secQuads) : null,
+      indexType: m.it ? 'u32' : 'u16',
+    }
+    : null);
+  while (queue.length) {
+    const msg = queue.shift();
+    if (msg.gen !== state.gen || !state.pending.has(msg.key)) continue;
+    state.renderer.setChunk(msg.key, msg.cx, msg.cz,
+      meshData(msg.solid, msg.secO), meshData(msg.liquid, msg.secL),
+      msg.minY, msg.maxY, msg.sec, msg.secC);
+    state.chunks.set(msg.key, { cx: msg.cx, cz: msg.cz, dim: msg.dim });
+    state.pending.delete(msg.key);
+    if (performance.now() - t0 > budget) break;
+  }
+}
+
+// Vecinos laterales que caen en el mismo tile 4x4 (y por tanto worker):
+// 1 +x, 2 -x, 4 +z, 8 -z.
+function waitMaskOf(cx, cz) {
+  let mask = 0;
+  if ((cx & 3) !== 3) mask |= 1;
+  if ((cx & 3) !== 0) mask |= 2;
+  if ((cz & 3) !== 3) mask |= 4;
+  if ((cz & 3) !== 0) mask |= 8;
+  return mask;
 }
 
 function fetchChunk(cx, cz, key, gen) {
   state.pending.add(key);
   state.inflight++;
   nextWorker(cx, cz).postMessage({
-    type: 'load', cx, cz, dim: state.dim, key, gen,
+    type: 'load', cx, cz, dim: state.dim, key, gen, waitMask: waitMaskOf(cx, cz),
   });
 }
 
 // ---------------------------------------------------------------- bucle
-function renderOpts() {
+function renderOpts(force = false) {
   const far = state.radius * 16 + 40;
-  const fogColor = state.fog ? [0.62, 0.78, 0.95] : [0.62, 0.78, 0.95];
-  return { fov: 70, far, fogColor, maxChunks: state.maxChunks };
+  const fogColor = [0.62, 0.78, 0.95];
+  return { fov: state.fov, far, fogColor, fog: state.fog, maxChunks: state.maxChunks, force };
 }
 
 // Captura en el mismo tick que el render: no hace falta preserveDrawingBuffer.
@@ -382,7 +512,7 @@ function captureView() {
   if (!state.renderer) return null;
   const prev = state.renderer.resScale;
   state.renderer.resScale = 1; // la captura siempre a resolución completa
-  state.renderer.render(state.cam, renderOpts());
+  state.renderer.render(state.cam, renderOpts(true));
   const url = glCanvas.toDataURL('image/png');
   state.renderer.resScale = prev;
   return url;
@@ -391,57 +521,162 @@ function captureView() {
 function loop(t) {
   if (!state.running) return;
   if (!state.renderer) { state.running = false; return; }
-  const dt = state.lastT ? Math.min(0.12, (t - state.lastT) / 1000) : 0.016;
+  // el tiempo real alimenta los fps; el acotado, la física (evita saltos tras
+  // pestañas en segundo plano o tirones largos)
+  const rawDt = state.lastT ? (t - state.lastT) / 1000 : 0.016;
+  const dt = Math.min(0.12, rawDt);
   state.lastT = t;
+  state.frameMs = state.frameMs * 0.9 + Math.min(200, dt * 1000) * 0.1;
 
+  // el ratón se acumula entre eventos y se aplica una vez por frame, ya
+  // filtrado (ver queueLook/applyPendingLook)
+  applyPendingLook(rawDt * 1000);
   moveCamera(dt);
   ensureChunks();
+  processUploads();
 
   const info = state.renderer.render(state.cam, renderOpts());
+  // el renderer reutiliza el frame anterior si nada cambió; se recuerda
+  // cuándo se dibujó de verdad para no adaptar la resolución estando parado
+  const drew = info !== state.lastInfo;
   state.lastInfo = info;
+  if (drew) state.lastDrewT = t;
 
   drawEntities();
-  updateHud(info, dt);
+  updateHud(info, rawDt);
   requestAnimationFrame(loop);
 }
 
+// ---------------------------------------------------------------- ajustes
+const SETTINGS_KEY = 'minecraftvisor.settings';
+const SETTINGS_VERSION = 3; // v3: sensibilidad en rad/px (0.002) y multiplicador de correr
+
+function saveSettings() {
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({
+      v: SETTINGS_VERSION,
+      sens: state.sens, speed: state.speed, radius: state.radius,
+      sprintMult: state.sprintMult,
+      invertY: state.invertY, showEntities: state.showEntities,
+      fog: state.fog, smooth: state.smooth,
+    }));
+  } catch { /* almacenamiento no disponible (modo privado) */ }
+}
+
+function loadSettings() {
+  try {
+    const s = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
+    // la sensibilidad solo se hereda entre versiones con la misma escala
+    if (s.v === SETTINGS_VERSION && Number.isFinite(s.sens)) {
+      state.sens = Math.max(0.1, Math.min(2, s.sens));
+    }
+    if (Number.isFinite(s.speed)) state.speed = Math.max(1, Math.min(20, s.speed));
+    if (Number.isFinite(s.sprintMult)) state.sprintMult = Math.max(1, Math.min(5, s.sprintMult));
+    if (Number.isFinite(s.radius)) state.radius = Math.max(2, Math.min(12, s.radius));
+    state.maxChunks = maxChunksForRadius(state.radius);
+    if (typeof s.invertY === 'boolean') state.invertY = s.invertY;
+    if (typeof s.showEntities === 'boolean') state.showEntities = s.showEntities;
+    if (typeof s.fog === 'boolean') state.fog = s.fog;
+    if (typeof s.smooth === 'boolean') state.smooth = s.smooth;
+  } catch { /* json inválido: se usan los valores por defecto */ }
+}
+
+loadSettings();
+
 function moveCamera(dt) {
   const keys = state.keys;
-  const speed = state.speed * dt * (state.sprint ? 2.6 : 1);
-  const cp = Math.cos(state.cam.pitch);
-  const forward = [Math.sin(state.cam.yaw) * cp, Math.sin(state.cam.pitch),
-    -Math.cos(state.cam.yaw) * cp];
-  const right = [Math.cos(state.cam.yaw), 0, Math.sin(state.cam.yaw)];
-  let moved = false;
-  const add = (v, s) => {
-    state.cam.x += v[0] * s; state.cam.y += v[1] * s; state.cam.z += v[2] * s;
-    moved = true;
-  };
-  if (keys.has('w')) add(forward, speed);
-  if (keys.has('s')) add(forward, -speed);
-  if (keys.has('d')) add(right, speed);
-  if (keys.has('a')) add(right, -speed);
-  if (keys.has(' ') || keys.has('e')) { state.cam.y += speed; moved = true; }
-  if (keys.has('shift') || keys.has('q')) { state.cam.y -= speed; moved = true; }
-  if (keys.has('arrowleft')) state.cam.yaw -= dt * 1.6;
-  if (keys.has('arrowright')) state.cam.yaw += dt * 1.6;
-  if (keys.has('arrowup')) state.cam.pitch = Math.min(1.55, state.cam.pitch + dt * 1.2);
-  if (keys.has('arrowdown')) state.cam.pitch = Math.max(-1.55, state.cam.pitch - dt * 1.2);
-  if (moved) state.cam.y = Math.max(-80, Math.min(340, state.cam.y));
+  const { forward, right } = moveAxes(state.cam.yaw, state.cam.pitch);
+  const dir = moveVector({
+    forward: keys.has('w'), backward: keys.has('s'),
+    left: keys.has('a'), right: keys.has('d'),
+    up: keys.has(' ') || keys.has('e'), down: keys.has('q'),
+  });
+  const speed = moveSpeed(state.speed, state.sprintMult, state.sprint);
+  // la intención del teclado es velocidad (bloques/s), no desplazamiento: se
+  // integra con dt, así que el resultado no depende de los fps
+  const target = [
+    (forward[0] * dir[2] + right[0] * dir[0]) * speed,
+    (forward[1] * dir[2] + dir[1]) * speed,
+    (forward[2] * dir[2] + right[1] * dir[0]) * speed,
+  ];
+  // integración con dt (suelo y techo de altura incluidos): la distancia no
+  // depende de los fps
+  const v = state.vel;
+  const pos = [state.cam.x, state.cam.y, state.cam.z];
+  integrateMotion(pos, v, target, dt, state.smooth);
+  if (Math.abs(v[0]) + Math.abs(v[1]) + Math.abs(v[2]) > 1e-4) {
+    state.cam.x = pos[0];
+    state.cam.y = Math.max(-80, Math.min(340, pos[1]));
+    state.cam.z = pos[2];
+  } else {
+    v[0] = 0; v[1] = 0; v[2] = 0;
+  }
+  if (keys.has('arrowleft')) state.cam.yaw -= dt * 1.8;
+  if (keys.has('arrowright')) state.cam.yaw += dt * 1.8;
+  if (keys.has('arrowup')) state.cam.pitch = Math.min(PITCH_MAX, state.cam.pitch + dt * 1.3);
+  if (keys.has('arrowdown')) state.cam.pitch = Math.max(-PITCH_MAX, state.cam.pitch - dt * 1.3);
+  // fov dinámico: se abre al correr y se cierra al hacer zoom (Z)
+  const moving = dir[0] !== 0 || dir[1] !== 0 || dir[2] !== 0;
+  const fovTarget = state.zoom ? 24 : 70 + (state.sprint && moving ? 7 : 0);
+  state.fov += (fovTarget - state.fov) * (1 - Math.exp(-dt * (state.zoom ? 14 : 8)));
+}
+
+function compass(yaw) {
+  const deg = ((yaw * 180 / Math.PI) % 360 + 360) % 360;
+  const names = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  return names[Math.round(deg / 45) % 8] + ' ' + deg.toFixed(0) + '°';
 }
 
 function updateHud(info, dt) {
+  // los fps miden el ritmo real del bucle: reutilizar el frame no cuenta como
+  // parón (el rAF sigue a 60 Hz aunque no se repinte)
   state.frames++;
   state.fpsT += dt;
   if (state.fpsT >= 0.5) {
-    state.fps = Math.round(state.frames / state.fpsT);
+    const measured = state.frames ? Math.round(state.frames / state.fpsT) : 0;
+    if (measured) state.fps = measured;
     state.frames = 0;
     state.fpsT = 0;
-    // resolución dinámica: baja si no llega a 28 fps, sube si sobran
-    if (state.renderer) {
+    // resolución dinámica: solo se adapta si de verdad se estuvo dibujando
+    // (parado, el bucle va a 60 Hz sin gastar GPU y no dice nada del coste).
+    // Baja en cuanto empeora y sube tras dos medidas buenas seguidas; si
+    // bajar la resolución no mejoró los fps, el límite no era el fill-rate
+    // (vsync/presentación/CPU): se revierte y se deja de bajar, porque solo
+    // empeoraría la nitidez sin ganar fluidez.
+    const active = performance.now() - state.lastDrewT < 1200;
+    if (measured && active && state.renderer) {
       let scale = state.resScale;
-      if (state.fps < 26) scale = Math.max(0.7, Math.round((scale - 0.1) * 10) / 10);
-      else if (state.fps > 48) scale = Math.min(1, Math.round((scale + 0.1) * 10) / 10);
+      if (state.resProbe) {
+        const gain = measured - state.resProbe.fps;
+        if (gain < 4 && scale < state.resProbe.scale) {
+          scale = state.resProbe.scale;
+          state.resLocked = true;
+        }
+        state.resProbe = null;
+      }
+      if (state.resLocked) {
+        // no se baja más; solo se intenta recuperar nitidez si va sobrado
+        if (state.fps > 52) {
+          state.resGood += 1;
+          if (state.resGood >= 2) { scale = Math.min(1, scale + 0.1); state.resGood = 0; }
+        } else {
+          state.resGood = 0;
+        }
+      } else if (state.fps < 25) {
+        state.resProbe = { scale, fps: measured };
+        scale -= 0.15;
+        state.resGood = 0;
+      } else if (state.fps < 38) {
+        state.resProbe = { scale, fps: measured };
+        scale -= 0.08;
+        state.resGood = 0;
+      } else if (state.fps > 52) {
+        state.resGood += 1;
+        if (state.resGood >= 2) { scale += 0.1; state.resGood = 0; }
+      } else {
+        state.resGood = 0;
+      }
+      scale = Math.max(0.5, Math.min(1, Math.round(scale * 20) / 20));
       if (scale !== state.resScale) {
         state.resScale = scale;
         state.renderer.resScale = scale;
@@ -453,36 +688,52 @@ function updateHud(info, dt) {
   if (state.hudAcc < 0.15) return; // no reescribir el DOM en cada frame
   state.hudAcc = 0;
   $('coords').textContent =
-    `XYZ ${c.x.toFixed(1)} / ${c.y.toFixed(1)} / ${c.z.toFixed(1)} · ${dimensionName(state.dim)}`;
+    `XYZ ${c.x.toFixed(1)} / ${c.y.toFixed(1)} / ${c.z.toFixed(1)} · ` +
+    `${dimensionName(state.dim)} · ${compass(c.yaw)}`;
   const chunk = `${Math.floor(c.x / 16)}, ${Math.floor(c.z / 16)}`;
   const res = state.resScale < 1 ? ` · res ${Math.round(state.resScale * 100)}%` : '';
   $('stats').textContent =
-    `${state.fps} fps · chunk ${chunk} · ${info.visible}/${info.total} mallas visibles · ` +
-    `${state.entities.length} entidades${res}`;
+    `${state.fps} fps · vel ${state.speed} · chunk ${chunk} · ` +
+    `${info.visible}/${info.total} mallas · ${state.entities.length} ent.${res}`;
 }
 
 function drawEntities() {
   // el overlay 2D no necesita 60 fps: rotular entidades es caro en CPU
   const now = performance.now();
-  if (now - drawEntities._t < 110) return;
+  if (now - drawEntities._t < 250) return;
   drawEntities._t = now;
-  const width = overlay.clientWidth;
-  const height = overlay.clientHeight;
+  const width = window.innerWidth;
+  const height = window.innerHeight;
+  if (!width || !height) return;
   if (overlay.width !== width || overlay.height !== height) {
     overlay.width = width;
     overlay.height = height;
   }
   overlayCtx.clearRect(0, 0, width, height);
-  if (!state.showEntities || !state.renderer) return;
+  if (!state.showEntities || !state.renderer) {
+    if (!overlay.classList.contains('hidden')) overlay.classList.add('hidden');
+    return;
+  }
+  const cam = state.cam;
+  const near = [];
+  const maxD2 = 60 * 60;
+  for (const e of state.entities) {
+    if (e.dim !== null && e.dim !== undefined && e.dim !== state.dim) continue;
+    const dx = e.x - cam.x, dy = e.y - cam.y, dz = e.z - cam.z;
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 > maxD2) continue;
+    near.push([Math.sqrt(d2), e]);
+  }
+  if (!near.length) {
+    overlay.classList.add('hidden');
+    return;
+  }
+  near.sort((a, b) => a[0] - b[0]);
   overlayCtx.font = '10px system-ui, sans-serif';
   overlayCtx.textBaseline = 'middle';
   let drawn = 0;
-  for (const e of state.entities) {
-    if (drawn >= 120) break;
-    if (e.dim !== null && e.dim !== undefined && e.dim !== state.dim) continue;
-    const dx = e.x - state.cam.x, dy = e.y - state.cam.y, dz = e.z - state.cam.z;
-    const dist = Math.hypot(dx, dy, dz);
-    if (dist > 60) continue;
+  for (const [dist, e] of near) {
+    if (drawn >= 60) break;
     if (!state.renderer.sectionVisible(e.x, e.y, e.z)) continue; // tras el terreno
     const p = state.renderer.project(state.cam, e.x, e.y + 0.5, e.z, width, height);
     if (!p || p.x < 0 || p.x > width || p.y < 0 || p.y > height) continue;
@@ -502,18 +753,154 @@ function drawEntities() {
     overlayCtx.fillText(label, p.x + 7, p.y);
     drawn++;
   }
+  overlay.classList.toggle('hidden', drawn === 0);
 }
 
 function resizeOverlay() {
-  overlay.width = overlay.clientWidth;
-  overlay.height = overlay.clientHeight;
+  overlay.width = window.innerWidth;
+  overlay.height = window.innerHeight;
+  state.renderer?.markResized();
 }
 
 // ---------------------------------------------------------------- controles
+// Radianes por píxel de movimiento del ratón con sensibilidad 1.0 (0.002 es el
+// valor inicial pedido; el deslizador de ajustes lo multiplica de 0.1 a 2).
+const MOUSE_SENS = 0.002;
+const FINE_AIM = 0.3; // multiplicador con Alt o botón derecho (puntería fina)
+let lockSkip = 0;
+
+function lockPointer() {
+  const canvas = glCanvas;
+  let p;
+  // movimiento crudo cuando el navegador lo admite: sin aceleración del
+  // sistema, la puntería es idéntica a cualquier velocidad del ratón
+  try {
+    p = canvas.requestPointerLock({ unadjustedMovement: true });
+  } catch {
+    p = canvas.requestPointerLock();
+  }
+  if (p && p.catch) {
+    p.catch(() => {
+      const fallback = canvas.requestPointerLock();
+      if (fallback && fallback.catch) {
+        fallback.catch(() => toast('No se pudo capturar el ratón'));
+      }
+    });
+  }
+}
+
 function isTyping(el) {
   if (!el) return false;
   const tag = (el.tagName || '').toLowerCase();
   return tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable;
+}
+
+function applyLook(dx, dy, scale = 1) {
+  // con zoom el campo de visión se estrecha: la misma sensación exige menos
+  // radianes por píxel (si no, apuntar de cerca se vuelve incontrolable)
+  const fovScale = Math.max(0.35, Math.tan(state.fov * Math.PI / 360) /
+    Math.tan(35 * Math.PI / 180));
+  const fine = state.fineAim && !state.zoom ? FINE_AIM : 1;
+  const sens = MOUSE_SENS * state.sens * fine * fovScale * scale;
+  const next = lookDelta(state.cam.yaw, state.cam.pitch, dx, dy, sens, state.invertY);
+  state.cam.yaw = next.yaw; // sin límite: puede dar más de una vuelta
+  state.cam.pitch = next.pitch; // acotado justo antes de la vertical
+}
+
+// ---------------------------------------------------------- filtro del ratón
+// En pointer lock sobre X11, cuando el cursor oculto choca con el borde de la
+// ventana el sistema lo recoloca de golpe: llegan deltas enormes (cientos de
+// píxeles), sobre todo en las esquinas, que giran la cámara media vuelta. Se
+// descartan esos saltos (van en dirección contraria al movimiento real) y se
+// acota el total por frame; el movimiento legítimo rápido no se toca.
+let pendingLookX = 0;
+let pendingLookY = 0;
+let moveAvgX = 0;
+let moveAvgY = 0;
+let moveLastT = 0;
+
+function queueLook(dx, dy, t = performance.now()) {
+  if (!dx && !dy) return;
+  const dt = moveLastT ? Math.max(1, Math.min(40, t - moveLastT)) : 8;
+  moveLastT = t;
+  const m = Math.sqrt(dx * dx + dy * dy);
+  // un salto mayor que un tercio de la ventana en un solo evento es
+  // imposible moviendo la mano: si además va contra la dirección reciente,
+  // es la recolocación del cursor y se descarta entero
+  const warpMin = Math.max(120, Math.min(innerWidth, innerHeight) * 0.3);
+  if (m > warpMin) {
+    if (dx * moveAvgX < 0) dx = 0;
+    if (dy * moveAvgY < 0) dy = 0;
+    if (!dx && !dy) return;
+  }
+  // tope físico por evento (~20 px/ms es ya un latigazo exagerado)
+  const velCap = 20 * dt + 8;
+  const m2 = Math.sqrt(dx * dx + dy * dy);
+  if (m2 > velCap) { const k = velCap / m2; dx *= k; dy *= k; }
+  moveAvgX = moveAvgX * 0.7 + dx * 0.3;
+  moveAvgY = moveAvgY * 0.7 + dy * 0.3;
+  pendingLookX += dx;
+  pendingLookY += dy;
+}
+
+function applyPendingLook(dtMs) {
+  if (!pendingLookX && !pendingLookY) return;
+  let dx = pendingLookX, dy = pendingLookY;
+  pendingLookX = 0;
+  pendingLookY = 0;
+  // tope por frame: una ráfaga de picos no puede girar la cámara en bloque
+  const m = Math.sqrt(dx * dx + dy * dy);
+  const cap = 12 * Math.max(4, Math.min(50, dtMs)) + 16;
+  if (m > cap) { const k = cap / m; dx *= k; dy *= k; }
+  applyLook(dx, dy);
+}
+
+function resetLookFilter() {
+  pendingLookX = 0;
+  pendingLookY = 0;
+  moveAvgX = 0;
+  moveAvgY = 0;
+  moveLastT = 0;
+}
+
+function setSensitivity(value) {
+  state.sens = Math.round(Math.max(0.1, Math.min(2, value)) * 100) / 100;
+  const slider = $('mouse-sens');
+  if (slider) slider.value = String(Math.round(state.sens * 10));
+  const label = $('mouse-sens-val');
+  if (label) label.textContent = state.sens.toFixed(1);
+  saveSettings();
+}
+
+function syncSettingsUI() {
+  $('render-distance').value = String(state.radius);
+  $('render-distance-val').textContent = String(state.radius);
+  $('move-speed').value = String(state.speed);
+  $('move-speed-val').textContent = String(state.speed);
+  $('sprint-mult').value = String(state.sprintMult);
+  $('sprint-mult-val').textContent = String(state.sprintMult);
+  $('mouse-sens').value = String(Math.round(state.sens * 10));
+  $('mouse-sens-val').textContent = state.sens.toFixed(1);
+  $('move-smooth').checked = state.smooth;
+  $('invert-y').checked = state.invertY;
+  $('show-entities').checked = state.showEntities;
+  $('show-fog').checked = state.fog;
+}
+
+function resetSettings() {
+  state.sens = 1;
+  state.speed = 2;
+  state.sprintMult = 3;
+  state.radius = 6;
+  state.invertY = false;
+  state.smooth = true;
+  state.showEntities = true;
+  state.fog = true;
+  state.maxChunks = maxChunksForRadius(state.radius);
+  state.scanT = 0;
+  saveSettings();
+  syncSettingsUI();
+  toast('Ajustes restaurados');
 }
 
 function resetCamera() {
@@ -524,82 +911,210 @@ function resetCamera() {
   state.cam.z = Number(spawn.z) + 0.5;
   state.cam.yaw = 0;
   state.cam.pitch = -0.25;
+  state.vel[0] = state.vel[1] = state.vel[2] = 0;
+  state.fov = 70;
 }
 
 function bindViewerUI() {
   const canvas = glCanvas;
+  let lastPointerType = 'mouse';
+  // contexto WebGL perdido (drivers móviles, memoria): no se puede recuperar
+  // sin reinicializar todos los recursos, así que se avisa y se para el bucle
+  canvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault();
+    state.running = false;
+    toast('Se perdió el contexto WebGL: recarga la página para continuar', 12000);
+  });
 
   canvas.addEventListener('click', () => {
-    if (!state.pointerLocked) canvas.requestPointerLock?.();
+    if (state.pointerLocked) return;
+    // en táctil no hay pointer-lock útil: se mira arrastrando
+    if (lastPointerType === 'touch') return;
+    // tras arrastrar para mirar no se captura el ratón por accidente
+    if (state.suppressClick) { state.suppressClick = false; return; }
+    lockPointer();
   });
   document.addEventListener('pointerlockchange', () => {
     state.pointerLocked = document.pointerLockElement === canvas;
+    canvas.style.cursor = state.pointerLocked ? 'none' : '';
+    // oculta también el cursor del sistema sobre el HUD mientras hay captura
+    document.body.classList.toggle('locked', state.pointerLocked);
+    // los primeros eventos tras capturar suelen traer un salto acumulado
+    lockSkip = state.pointerLocked ? 2 : 0;
+    resetLookFilter();
+    // al liberar (Escape) no deben quedar teclas ni inercia residuales
+    if (!state.pointerLocked) releaseKeys();
+    updateLockHint();
   });
-  document.addEventListener('mousemove', (e) => {
-    if (!state.pointerLocked) return;
-    const sens = 0.0026 * state.sens;
-    state.cam.yaw += e.movementX * sens;
-    state.cam.pitch = Math.max(-1.55, Math.min(1.55,
-      state.cam.pitch - e.movementY * sens * (state.invertY ? -1 : 1)));
+  document.addEventListener('pointerlockerror', () => {
+    // puede ser el primer intento (unadjustedMovement no soportado) y que el
+    // fallback sí funcione: solo se avisa si al final no hay captura
+    setTimeout(() => {
+      if (!document.pointerLockElement) {
+        toast('El navegador rechazó la captura del ratón · haz clic de nuevo');
+      }
+    }, 400);
+    updateLockHint();
   });
 
+  // pointerrawupdate llega antes que mousemove (menos latencia) cuando existe
+  const lookEvent = ('onpointerrawupdate' in window) ? 'pointerrawupdate' : 'mousemove';
+  document.addEventListener(lookEvent, (e) => {
+    if (!state.pointerLocked) return;
+    if (e.pointerType && e.pointerType !== 'mouse') return;
+    if (lockSkip > 0) { lockSkip--; return; }
+    // se acumula y filtra; se aplica una vez por frame en el bucle
+    queueLook(e.movementX || 0, e.movementY || 0);
+  }, { passive: true });
+
   // mirar arrastrando (táctil o sin pointer lock)
-  let dragging = false, lastX = 0, lastY = 0;
+  let dragging = false, dragId = null, lastX = 0, lastY = 0, dragDist = 0;
   canvas.addEventListener('pointerdown', (e) => {
     if (state.pointerLocked) return;
-    dragging = true; lastX = e.clientX; lastY = e.clientY;
-    canvas.setPointerCapture(e.pointerId);
+    lastPointerType = e.pointerType || 'mouse';
+    dragging = true; dragId = e.pointerId;
+    lastX = e.clientX; lastY = e.clientY; dragDist = 0;
+    try { canvas.setPointerCapture(e.pointerId); } catch { /* ya liberado */ }
   });
   canvas.addEventListener('pointermove', (e) => {
     if (!dragging || state.pointerLocked) return;
-    const sens = 0.005 * state.sens;
-    state.cam.yaw += (e.clientX - lastX) * sens;
-    state.cam.pitch = Math.max(-1.55, Math.min(1.55,
-      state.cam.pitch - (e.clientY - lastY) * sens * (state.invertY ? -1 : 1)));
+    // si se soltó el botón fuera de la ventana, el arrastre se corta solo
+    if (e.pointerId === dragId && e.buttons === 0) { endDrag(); return; }
+    const dx = e.clientX - lastX;
+    const dy = e.clientY - lastY;
     lastX = e.clientX; lastY = e.clientY;
+    dragDist += Math.abs(dx) + Math.abs(dy);
+    if (dragDist > 4) state.suppressClick = true;
+    // el dedo es menos preciso que el ratón: un poco más de sensibilidad
+    applyLook(dx, dy, e.pointerType === 'touch' ? 1.25 : 1);
   });
-  const endDrag = () => { dragging = false; };
+  function endDrag() {
+    dragging = false;
+    dragId = null;
+    // el clic que sigue al arrastre no debe capturar el ratón; se limpia solo
+    // por si el navegador no llega a emitir el clic (cancelación táctil)
+    if (state.suppressClick) setTimeout(() => { state.suppressClick = false; }, 300);
+  }
   canvas.addEventListener('pointerup', endDrag);
   canvas.addEventListener('pointercancel', endDrag);
+  canvas.addEventListener('lostpointercapture', endDrag);
+
+  // botón derecho = puntería fina mientras se mantiene; a nivel de ventana
+  // para que soltarlo fuera del canvas no la deje activada
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  addEventListener('pointerdown', (e) => { if (e.button === 2) state.fineAim = true; });
+  addEventListener('pointerup', (e) => { if (e.button === 2) state.fineAim = false; });
 
   addEventListener('keydown', (e) => {
     if (isTyping(e.target)) return;
     const key = e.key.toLowerCase();
-    if (key === 'control') state.sprint = true;
-    if (['w', 'a', 's', 'd', ' ', 'shift', 'e', 'q', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(key)) {
+    if (key === 'control' || key === 'shift') state.sprint = true;
+    if (key === 'alt') { state.fineAim = true; e.preventDefault(); }
+    if (key === 'z') state.zoom = true;
+    if (key === '[' || key === ']') {
+      setSensitivity(state.sens + (key === ']' ? 0.05 : -0.05));
+      toast(`Sensibilidad ${state.sens.toFixed(2)}`);
+    }
+    if (['w', 'a', 's', 'd', ' ', 'e', 'q', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(key)) {
       state.keys.add(key);
       if (key === ' ' || key.startsWith('arrow')) e.preventDefault();
     }
     if (key === 'r') resetCamera();
+    if (e.repeat) return; // los atajos de alternancia no se repiten al mantener
+    if (key === 'f') {
+      state.fog = !state.fog;
+      $('show-fog').checked = state.fog;
+      saveSettings();
+      toast(state.fog ? 'Niebla activada' : 'Niebla desactivada');
+    }
+    if (key === 'h' && state.running) {
+      state.hudVisible = !state.hudVisible;
+      $('hud').classList.toggle('hidden', !state.hudVisible);
+      toast(state.hudVisible ? 'HUD visible' : 'HUD oculto · H para mostrarlo');
+    }
+    if (key === 'escape') {
+      $('settings-panel').classList.add('hidden');
+      $('goto-panel').classList.add('hidden');
+    }
   });
   addEventListener('keyup', (e) => {
     const key = e.key.toLowerCase();
-    if (key === 'control') state.sprint = false;
+    if (key === 'control' || key === 'shift') state.sprint = false;
+    if (key === 'alt') state.fineAim = false;
+    if (key === 'z') state.zoom = false;
     if (!isTyping(e.target)) state.keys.delete(key);
   });
-  addEventListener('blur', () => { state.keys.clear(); state.sprint = false; });
+  const releaseKeys = () => {
+    state.keys.clear();
+    state.sprint = false;
+    state.fineAim = false;
+    state.zoom = false;
+    // evita el salto de dt al recuperar el foco tras una pausa
+    state.lastT = 0;
+  };
+  addEventListener('blur', () => { releaseKeys(); resetLookFilter(); });
+  addEventListener('focusin', (e) => { if (isTyping(e.target)) releaseKeys(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { releaseKeys(); resetLookFilter(); }
+  });
+  // los botones del HUD no deben quedarse con el foco (Space los activaría)
+  document.addEventListener('click', (e) => {
+    const btn = e.target && e.target.closest && e.target.closest('button');
+    if (btn) btn.blur();
+  });
 
   addEventListener('wheel', (e) => {
+    if (!state.running) return;
     if (e.target && e.target.closest && e.target.closest('#settings-panel, #goto-panel, #hud-right')) return;
-    state.speed = Math.max(2, Math.min(30, state.speed + (e.deltaY < 0 ? 1 : -1)));
+    // sobre el visor la rueda es nuestra: sin esto Ctrl+rueda hace zoom de página
+    e.preventDefault();
+    if (e.ctrlKey) {
+      const radius = Math.max(2, Math.min(12, state.radius + (e.deltaY < 0 ? 1 : -1)));
+      if (radius !== state.radius) {
+        state.radius = radius;
+        state.maxChunks = maxChunksForRadius(radius);
+        state.scanT = 0;
+        $('render-distance').value = String(radius);
+        $('render-distance-val').textContent = String(radius);
+        saveSettings();
+      }
+      return;
+    }
+    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+    state.speed = Math.round(Math.max(1, Math.min(20, state.speed * factor)) * 10) / 10;
     $('move-speed').value = String(state.speed);
     $('move-speed-val').textContent = String(state.speed);
-  }, { passive: true });
+    saveSettings();
+  }, { passive: false });
 
   $('render-distance').addEventListener('input', (e) => {
     state.radius = Number(e.target.value);
+    state.maxChunks = maxChunksForRadius(state.radius);
+    state.scanT = 0; // fuerza un escaneo con el nuevo radio
     $('render-distance-val').textContent = String(state.radius);
+    saveSettings();
   });
   $('move-speed').addEventListener('input', (e) => {
     state.speed = Number(e.target.value);
     $('move-speed-val').textContent = String(state.speed);
+    saveSettings();
+  });
+  $('sprint-mult').addEventListener('input', (e) => {
+    state.sprintMult = Number(e.target.value);
+    $('sprint-mult-val').textContent = String(state.sprintMult);
+    saveSettings();
   });
   $('mouse-sens').addEventListener('input', (e) => {
     state.sens = Number(e.target.value) / 10;
     $('mouse-sens-val').textContent = state.sens.toFixed(1);
+    saveSettings();
   });
-  $('invert-y').addEventListener('change', (e) => { state.invertY = e.target.checked; });
-  $('show-entities').addEventListener('change', (e) => { state.showEntities = e.target.checked; });
+  $('move-smooth').addEventListener('change', (e) => {
+    state.smooth = e.target.checked;
+    saveSettings();
+  });
+  $('invert-y').addEventListener('change', (e) => { state.invertY = e.target.checked; saveSettings(); });
+  $('show-entities').addEventListener('change', (e) => { state.showEntities = e.target.checked; saveSettings(); });
   $('btn-snap').addEventListener('click', () => {
     const url = captureView();
     if (!url) return;
@@ -608,10 +1123,18 @@ function bindViewerUI() {
     a.href = url;
     a.click();
   });
-  $('show-fog').addEventListener('change', (e) => { state.fog = e.target.checked; });
+  $('show-fog').addEventListener('change', (e) => { state.fog = e.target.checked; saveSettings(); });
+  $('btn-reset-settings').addEventListener('click', resetSettings);
 
-  $('btn-settings').addEventListener('click', () => $('settings-panel').classList.toggle('hidden'));
+  // refleja los ajustes guardados en los controles
+  syncSettingsUI();
+
+  $('btn-settings').addEventListener('click', () => {
+    document.exitPointerLock?.(); // el menú necesita el cursor libre
+    $('settings-panel').classList.toggle('hidden');
+  });
   $('btn-goto').addEventListener('click', () => {
+    document.exitPointerLock?.();
     const panel = $('goto-panel');
     panel.classList.toggle('hidden');
     if (!panel.classList.contains('hidden')) {
@@ -638,6 +1161,7 @@ function bindViewerUI() {
     $('hud').classList.add('hidden');
     $('start').classList.remove('hidden');
     document.title = 'MinecraftVisor · mundos Bedrock';
+    updateLockHint();
   });
 
   // táctil: d-pad
@@ -646,15 +1170,27 @@ function bindViewerUI() {
     $('touch-controls').classList.remove('hidden');
     for (const btn of document.querySelectorAll('#touch-controls button')) {
       const key = btn.dataset.key;
-      const press = (e) => { e.preventDefault(); state.keys.add(key); btn.classList.add('on'); };
-      const release = (e) => { e.preventDefault(); state.keys.delete(key); btn.classList.remove('on'); };
+      const press = (e) => {
+        e.preventDefault();
+        // captura del puntero: el botón sigue pulsado aunque el dedo se
+        // desplace fuera (antes se soltaba solo con salir del borde)
+        try { btn.setPointerCapture(e.pointerId); } catch { /* sin captura */ }
+        state.keys.add(key);
+        btn.classList.add('on');
+      };
+      const release = (e) => {
+        e.preventDefault();
+        state.keys.delete(key);
+        btn.classList.remove('on');
+      };
       btn.addEventListener('pointerdown', press);
       btn.addEventListener('pointerup', release);
       btn.addEventListener('pointercancel', release);
-      btn.addEventListener('pointerleave', release);
     }
   }
   addEventListener('resize', resizeOverlay);
+  // en móvil la barra del navegador cambia el alto útil sin disparar resize
+  window.visualViewport?.addEventListener('resize', resizeOverlay);
 }
 
 // ---------------------------------------------------------------- arranque
@@ -666,6 +1202,7 @@ window.__visor = {
   openWorld,
   openSeed,
   capture: captureView,
+  lookFilter: { queue: queueLook, apply: applyPendingLook, reset: resetLookFilter },
   setPose(x, y, z, yaw, pitch) {
     if (Number.isFinite(x)) state.cam.x = x;
     if (Number.isFinite(y)) state.cam.y = y;

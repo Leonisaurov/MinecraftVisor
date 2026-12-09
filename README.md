@@ -9,12 +9,35 @@ para una vista previa procedural determinista.
   escribe sobre el mundo.
 - **Render 3D**: WebGL2 propio (sin dependencias), con texturas oficiales del
   resource pack vanilla, culling de caras, oclusión ambiental, niebla, agua
-  transparente y cielo degradado. Losas y escaleras se dibujan con su forma real.
-- **Navegación**: WASD + ratón (pointer lock), Ctrl para correr, Espacio/Shift
-  para subir/bajar, flechas para girar, R para volver al spawn, rueda para
-  velocidad, sensibilidad e inversión del ratón ajustables, salto a
-  coordenadas, selector de dimensión, control táctil en pantallas táctiles y
-  captura de la vista en PNG.
+  transparente visible desde ambos lados, cielo degradado con sol y halo, y
+  filtrado trilineal + anisotrópico del atlas en GPU real (en rasterizadores
+  software se mantiene el filtrado barato). Losas, escaleras, puertas,
+  trampillas, vallas, muros, paneles, antorchas, escaleras de mano, capas de
+  nieve, alfombras y otras piezas se dibujan con su forma real (cajas parciales
+  con UV recortado, no cubos con la textura estirada), usando las cajas exactas
+  que publica el propio juego cuando están disponibles (muros, yunque, campana,
+  compostera, muela, pastel, portal del End…) y modelos por estado para cable de
+  redstone con conexiones, repetidores/comparadores, cofres, cajas de shulker,
+  marcos, portales, carteles colgantes y contenedores.
+- **Navegación**: WASD + ratón (pointer lock con movimiento crudo
+  `unadjustedMovement` cuando el navegador lo admite y fallback si no; clic
+  captura el ratón y Escape lo libera), Shift (o Ctrl) para correr, Z para
+  zoom, Espacio/E subir, Q bajar, flechas para girar, R para volver al
+  spawn, F niebla, H ocultar HUD, rueda para velocidad y Ctrl+rueda para
+  distancia, sensibilidad e inversión del ratón ajustables, salto a coordenadas,
+  selector de dimensión, control táctil en pantallas táctiles y captura de la
+  vista en PNG. Velocidad normal 2 bloques/s y 6 con Shift (×3 configurable);
+  la rotación usa solo desplazamiento relativo del ratón: 0.002 rad/px con
+  sensibilidad 1, sin aceleración artificial. El ratón se lee con
+  `pointerrawupdate` cuando existe, se
+  acumula y aplica una vez por frame, y filtra los saltos que llegan cuando el
+  cursor oculto choca con los bordes o esquinas de la ventana (por evento y por
+  frame); tiene puntería fina con Alt o botón derecho y atajos `[` / `]` para la
+  sensibilidad; la sensibilidad se compensa con el FOV del zoom; el movimiento
+  del teclado se integra con dt (independiente de los fps); los ajustes se
+  guardan en `localStorage`. Arrastrar para mirar ya no dispara la captura del
+  ratón al soltar, y el arrastre se corta solo si se suelta el botón fuera de la
+  ventana.
 - **Interfaz**: página de inicio para abrir mundo/semilla, explorador de
   carpetas del servidor, HUD con coordenadas/chunks/FPS y marcadores de
   entidades.
@@ -26,7 +49,42 @@ para una vista previa procedural determinista.
   BFS de secciones estilo Sodium** (solo se dibuja lo alcanzable a través de
   caras no opacas; cacheado hasta que cambia la sección de la cámara o los
   chunks), dibujo opaco de cerca a lejos (early-z), tope de chunks visibles,
-  resolución dinámica según fps, mipmaps del atlas y buffers estáticos por chunk.
+  resolución dinámica según fps reales (con prueba de mejora: si bajar la
+  resolución no sube los fps, se revierte y no se insiste), mipmaps del atlas y
+  buffers estáticos por chunk. Cuando la cámara y los chunks no cambian no se
+  repinta nada: el último frame se reutiliza (ahorra GPU y batería en pausas).
+- **Optimizaciones de fluidez**:
+  - Subida de mallas a la GPU **presupuestada por frame** (~15 % del tiempo de
+    frame, entre 2 y 8 ms): las ráfagas del worker ya no bloquean el frame.
+  - **Pase opaco sin `discard`** y pase de recorte aparte (hojas, cristal,
+    plantas): el `discard` desactivaba el early-z de todo el terreno en GPU
+    móvil. Ambos comparten VAO: los quads de recorte van al final del buffer.
+  - Mesher **2.3× más rápido** (tablas precalculadas por cara, AO y UV
+    empaquetados sin ramas, vecinos resueltos una vez por chunk, decodificación
+    de subchunks con tablas) y con **buffers reutilizados entre chunks** (menos
+    basura del recolector).
+  - **Espera corta a los vecinos del mismo worker** antes de mallar (con ack y
+    timeout): evita caras de borde duplicadas que nunca se volvían a cullar
+    (~25 % menos vértices en la medición A/B).
+  - BFS de oclusión **limitado a 180 ms** durante el streaming, espiral de
+    carga precalculada y tope de chunks coherente con lo que se dibuja; al
+    volar se desaloja lo más lejano en vez de dejar de pedir lo cercano.
+  - **Greedy meshing con repetición de textura**: las caras coplanares iguales
+    (tile, tinte y AO) se fusionan en un solo quad; la repetición viaja en bits
+    libres del vértice y el shader hace `fract()` del UV. Validado celda a celda
+    contra el mesher original (mismas caras, mismos tiles/tintes/AO): 3.4× menos
+    vértices y 3.4× menos memoria de mallas en la escena de prueba.
+  - **Dibujo por rachas de secciones visibles**: el BFS de oclusión ya no solo
+    decide si se dibuja el chunk; dentro de cada malla se dibujan únicamente las
+    secciones alcanzables (los quads están ordenados por sección), con un solo
+    draw para las rachas contiguas y vuelta al chunk completo si hay demasiadas.
+  - DPR limitado en pantallas táctiles, sin `backdrop-filter` en el HUD (se
+    recomponía sobre el canvas cada frame) y overlay de entidades oculto cuando
+    no hay nada que dibujar.
+  - Servidor con **caché LRU de chunks serializados**, `HTTP/1.1` keep-alive,
+    **gzip de estáticos y respuestas JSON**, y **ETag/304** para que el
+    navegador revalide sin volver a bajar los archivos: revisitar una zona ya no
+    relee LevelDB ni reparsea NBT, y la página carga menos datos.
 
 ## Requisitos
 
@@ -88,15 +146,18 @@ web/              cliente WebGL (sin dependencias)
   renderer.js     renderer WebGL2
   mesher.js       worker: descarga chunks, los decodifica y genera mallas
   textures.js     atlas oficial y clasificación de bloques
-  assets/         atlas.png, block-tiles.json, blocks.json, terrain_texture.json
+  assets/         atlas.png, block-tiles.json, block-shapes.json, blocks.json,
+                  terrain_texture.json
 tools/
-  build_atlas.py       reconstruye el atlas desde el resource pack vanilla
-  build_block_tiles.py resuelve blocks.json → terrain_texture.json → atlas
+  build_atlas.py          reconstruye el atlas desde el resource pack vanilla
+  build_block_tiles.py    resuelve blocks.json → terrain_texture.json → atlas
+  extract_block_shapes.py extrae las cajas exactas de shapes.brarchive
 tests/            pruebas y arneses de navegador
 ```
 
-`block-tiles.json` es el único asset que carga el cliente: ya trae el tile de
-cada cara de cada bloque resuelto contra el atlas oficial.
+El cliente carga `block-tiles.json` (tile de cada cara de cada bloque contra el
+atlas oficial) y `block-shapes.json` (cajas AABB exactas de las formas de bloque
+que publica el propio juego).
 
 ## Pruebas
 
@@ -104,6 +165,21 @@ Unittest (sin pytest):
 
 ```sh
 python3 -m unittest discover -s tests -v
+```
+
+Comprobación del renderer sin GPU (stub de WebGL2 en Node):
+
+```sh
+node tests/renderer_check.mjs
+```
+
+Comprobación del mesher sin navegador (chunk sintético con piezas de cada
+familia no cúbica: losas, escaleras, puertas, flores y plantas dobles, vallas,
+muros, paneles, antorchas, enredaderas, bambú, faroles, calderos, yunques,
+fogatas, velas, estalagmitas… y culling por cobertura):
+
+```sh
+node tests/mesher_check.mjs
 ```
 
 Arnés CDP sobre Chromium headless (UI/JS y capturas):
@@ -144,3 +220,25 @@ mapas `_mers`, compone las capas overlay (lado del césped sobre tierra), deja u
 margen de 2 px por tile (para mipmaps sin sangrado entre tiles) y guarda la
 cobertura alfa y si cada textura es gris (tintable). `build_block_tiles.py`
 resuelve después cada bloque usando `blocks.json` y `terrain_texture.json`.
+
+## Formas exactas de bloque
+
+El APK instalado trae `shapes.brarchive` con las cajas AABB que usa el juego
+(muros con todas sus conexiones, yunque, campana, compostera, muela, pastel,
+portal del End…). Con root se puede extraer y convertir al JSON que consume el
+visor:
+
+```sh
+DIR=/data/app/.../com.mojang.minecraftpe-.../
+su -c "unzip -p ${DIR}split_install_pack.apk \
+  assets/assets/behavior_packs/vanilla/__brarchive/shapes.brarchive" > shapes.brarchive
+python3 tools/extract_block_shapes.py --shapes shapes.brarchive \
+  --out web/assets/block-shapes.json
+```
+
+`extract_block_shapes.py` no copia assets del juego: solo vuelca el nombre de
+cada forma y los seis números de cada caja. El visor las usa cuando existen y
+cae a sus modelos procedurales para las formas que el archivo no cubre (puertas,
+escaleras, paneles, antorchas…). Los modelos visuales completos de Bedrock no
+están en el resource pack: viven en el binario del juego, por eso el resto se
+aproxima por nombre y estados.

@@ -62,22 +62,31 @@ def main() -> int:
     ap.add_argument("--url")
     ap.add_argument("--wait", type=float, default=5)
     ap.add_argument("--wait2", type=float, default=2)
+    ap.add_argument("--script-timeout", type=float, default=30,
+                    help="segundos que puede tardar --eval (promesas incluidas)")
     ap.add_argument("--eval", dest="expr")
     ap.add_argument("--eval2", dest="expr2")
+    ap.add_argument("--actions", help="JSON de WebDriver:PerformActions (entrada real) antes de --eval")
+    ap.add_argument("--actions2", help="JSON de WebDriver:PerformActions entre --eval y --eval2")
     ap.add_argument("--out")
     ap.add_argument("--save-eval", help="guarda el resultado de --eval (data URL) en este archivo")
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=800)
     args = ap.parse_args()
 
-    m = Marionette()
+    m = Marionette(timeout=max(120, args.script_timeout + 30))
     try:
         m.command("WebDriver:NewSession", {"capabilities": {"alwaysMatch": {}}})
+        m.command("WebDriver:SetTimeouts",
+                  {"script": int(args.script_timeout * 1000), "pageLoad": 120000})
         m.command("WebDriver:SetWindowRect",
                   {"width": args.width, "height": args.height, "x": 0, "y": 0})
         if args.url:
             m.command("WebDriver:Navigate", {"url": args.url})
         time.sleep(args.wait)
+        if args.actions:
+            m.command("WebDriver:PerformActions", {"actions": json.loads(args.actions)})
+            time.sleep(0.5)
         out = {}
         if args.expr:
             value = m.command("WebDriver:ExecuteScript",
@@ -91,6 +100,9 @@ def main() -> int:
             else:
                 out["eval"] = value
             time.sleep(args.wait2)
+        if args.actions2:
+            m.command("WebDriver:PerformActions", {"actions": json.loads(args.actions2)})
+            time.sleep(0.5)
         if args.expr2:
             value2 = m.command("WebDriver:ExecuteScript",
                                {"script": f"return ({args.expr2});",

@@ -1,0 +1,500 @@
+// Prueba del worker de meshing sin navegador: alimenta un chunk sintético con
+// un bloque de cada forma no cúbica y valida la geometría emitida (grosor,
+// extensión, UV por caja y culling por cobertura).
+// Uso: node tests/mesher_check.mjs
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+if (!globalThis.atob) {
+  globalThis.atob = (text) => Buffer.from(text, 'base64').toString('binary');
+}
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, '..');
+const blockTilesRaw = fs.readFileSync(path.join(root, 'web/assets/block-tiles.json'), 'utf8');
+const blockTiles = JSON.parse(blockTilesRaw);
+const blockShapes = JSON.parse(
+  fs.readFileSync(path.join(root, 'web/assets/block-shapes.json'), 'utf8'));
+
+// worker mínimo: postMessage entrega al test y fetch sirve los assets/chunk
+globalThis.self = globalThis;
+const inbox = [];
+const waiters = [];
+globalThis.postMessage = (msg) => {
+  if (waiters.length) waiters.shift()(msg);
+  else inbox.push(msg);
+};
+const nextMsg = () => (inbox.length ? Promise.resolve(inbox.shift())
+  : new Promise((resolve) => waiters.push(resolve)));
+
+let chunkPayload = null;
+globalThis.fetch = async (url) => {
+  const u = String(url);
+  if (u === 'assets/block-tiles.json') return { ok: true, json: async () => blockTiles };
+  if (u === 'assets/block-shapes.json') return { ok: true, json: async () => blockShapes };
+  if (u.startsWith('/api/chunk')) return { ok: true, json: async () => chunkPayload };
+  throw new Error('fetch inesperado: ' + u);
+};
+
+await import(new URL('../web/mesher.js', import.meta.url).href);
+const send = (data) => self.onmessage({ data });
+
+// ---------------------------------------------------------------- chunk sintético
+const B = (name, states = {}) => ({ name: 'minecraft:' + name, states });
+
+// índice 0 = aire; el resto cubre una pieza de cada familia
+const palette = [
+  B('air'),
+  B('stone'),
+  B('oak_stairs', { weirdo_direction: 0 }),
+  B('oak_slab', { 'minecraft:vertical_half': 'bottom' }),
+  B('oak_slab', { 'minecraft:vertical_half': 'top' }),
+  B('wooden_door', { 'minecraft:cardinal_direction': 'east', open_bit: 0, upper_block_bit: 0, door_hinge_bit: 0 }),
+  // la mitad superior guarda a propósito una dirección distinta (como Bedrock)
+  B('wooden_door', { 'minecraft:cardinal_direction': 'north', open_bit: 1, upper_block_bit: 1, door_hinge_bit: 1 }),
+  B('poppy'),
+  B('tall_grass', { upper_block_bit: 0 }),
+  B('tall_grass', { upper_block_bit: 1 }),
+  B('oak_trapdoor', { direction: 0, open_bit: 0, upside_down_bit: 0 }),
+  B('oak_fence'),
+  B('glass_pane'),
+  B('cobblestone_wall', { wall_post_bit: 1 }),
+  B('torch', { torch_facing_direction: 'top' }),
+  B('lily_pad'),
+];
+
+const placements = [
+  [0, 0, 0, 1], [2, 0, 0, 2], [4, 0, 0, 3], [6, 0, 0, 4],
+  [8, 0, 0, 7], [10, 0, 0, 8], [12, 0, 0, 9], [14, 0, 0, 15],
+  [0, 0, 2, 5], [0, 1, 2, 6], [1, 0, 2, 1], [1, 1, 2, 1],
+  [3, 0, 2, 10], [5, 0, 2, 11], [7, 0, 2, 12], [9, 0, 2, 13],
+  [11, 0, 2, 14], [13, 0, 2, 1], [14, 0, 2, 11],
+  // cobertura: losa superior encima de piedra (no la tapa) y losa inferior (sí)
+  [0, 0, 4, 1], [0, 1, 4, 4], [4, 0, 4, 1], [4, 1, 4, 3],
+];
+
+// segunda sección: piezas decorativas y de mobiliario
+const palette2 = [
+  B('air'),
+  B('stone'),
+  B('vine'),
+  B('bamboo'),
+  B('chain'),
+  B('lantern'),
+  B('hopper'),
+  B('cauldron'),
+  B('anvil'),
+  B('brewing_stand'),
+  B('campfire'),
+  B('candle'),
+  B('sea_pickle'),
+  B('turtle_egg'),
+  B('pointed_dripstone', { dripstone_thickness: 'frustum' }),
+  B('pink_petals'),
+  B('cobblestone_wall', { wall_post_bit: 1 }),
+];
+
+const placements2 = [
+  [0, 0, 0, 2], [1, 0, 0, 1], // enredadera sobre pared +x
+  [2, 0, 0, 3], // bambú
+  [4, 0, 0, 4], // cadena
+  [6, 0, 0, 5], [6, 1, 0, 1], // farol colgando
+  [8, 0, 0, 6], // tolva
+  [10, 0, 0, 7], // caldero
+  [12, 0, 0, 8], // yunque
+  [14, 0, 0, 9], // soporte de pociones
+  [0, 0, 2, 10], // fogata
+  [2, 0, 2, 11], // vela
+  [4, 0, 2, 12], // pepinillo de mar
+  [6, 0, 2, 13], // huevo de tortuga
+  [8, 0, 2, 14], // estalagmita
+  [10, 0, 2, 15], // pétalos rosados
+  [12, 0, 2, 16], [13, 0, 2, 1], // muro conectado a piedra
+];
+
+// tercera sección: redstone, contenedores y decorativas especiales
+const palette3 = [
+  B('air'),
+  B('stone'),
+  B('redstone_wire'),
+  B('shulker_box'),
+  B('slime'),
+  B('dragon_egg'),
+  B('frame', { facing_direction: 2 }),
+  B('chiseled_bookshelf', { books_stored: 63 }),
+  B('beacon'),
+  B('dried_ghast'),
+  B('end_portal'),
+  B('enchanting_table'),
+  B('unpowered_repeater', { 'minecraft:cardinal_direction': 'east', repeater_delay: 0 }),
+  B('unpowered_comparator', { 'minecraft:cardinal_direction': 'north', output_subtract_bit: 0 }),
+  B('honey_block'),
+  B('oak_hanging_sign', { hanging: 0, attached_bit: 0 }),
+];
+
+const placements3 = [
+  [0, 0, 0, 2], // cable aislado
+  [2, 0, 0, 2], [3, 0, 0, 1], [3, 1, 0, 2], // cable junto a piedra y subida por la pared
+  [4, 0, 0, 2], [5, 0, 0, 2], [6, 0, 0, 2], // línea de cable
+  [7, 0, 0, 2], [7, 0, 1, 2], [7, 0, 2, 2], // línea de cable norte-sur
+  [8, 0, 0, 3], // caja de shulker
+  [10, 0, 0, 4], // slime
+  [12, 0, 0, 5], // huevo de dragón
+  [14, 0, 0, 6], // marco colgado al sur
+  [0, 0, 2, 7], // estantería tallada
+  [2, 0, 2, 8], // faro
+  [4, 0, 2, 9], // ghast seco
+  [6, 0, 2, 10], // portal del End
+  [8, 0, 2, 11], // mesa de encantamientos
+  [10, 0, 2, 12], // repetidor
+  [12, 0, 2, 13], // comparador
+  [14, 0, 2, 14], // bloque de miel
+  [15, 0, 0, 15], // cartel colgante
+];
+
+function section(cy, pal, place) {
+  // mismo empaquetado que Bedrock: índice con Y como componente rápida
+  const bits = pal.length <= 16 ? 4 : 5;
+  const perWord = Math.floor(32 / bits);
+  const words = new Uint32Array(Math.ceil(4096 / perWord));
+  for (const [x, y, z, pi] of place) {
+    const pos = x * 256 + z * 16 + y;
+    words[(pos / perWord) | 0] |= pi << ((pos % perWord) * bits);
+  }
+  const buf = Buffer.alloc(words.length * 4);
+  for (let i = 0; i < words.length; i++) buf.writeUInt32LE(words[i], i * 4);
+  return { cy, bits, palette: pal, words: buf.toString('base64') };
+}
+
+chunkPayload = {
+  x: 0, z: 0, dim: 0,
+  sections: [section(0, palette, placements), section(1, palette2, placements2),
+    section(2, palette3, placements3)],
+};
+send({ type: 'load', cx: 0, cz: 0, dim: 0, key: '0:0,0', gen: 1 });
+let msg = await nextMsg();
+while (msg.type === 'queued') msg = await nextMsg();
+if (msg.type !== 'mesh') {
+  console.error('respuesta inesperada del mesher:', msg);
+  process.exit(1);
+}
+
+// ---------------------------------------------------------------- decodificación
+const vbuf = new Uint32Array(msg.solid.vertices);
+const quads = [];
+for (let q = 0; q < vbuf.length / 12; q++) {
+  const quad = [];
+  for (let i = 0; i < 4; i++) {
+    const o = q * 12 + i * 3;
+    const pos = vbuf[o], uv = vbuf[o + 1];
+    quad.push({
+      x: (pos & 511) / 16,
+      y: (((pos >> 18) & 8191) - 1024) / 16,
+      z: ((pos >> 9) & 511) / 16,
+      tile: uv & 4095,
+      u: (uv >> 12) & 15,
+      v: (uv >> 16) & 15,
+    });
+  }
+  quads.push(quad);
+}
+
+const EPS = 1e-4;
+const fails = [];
+const ok = (cond, label) => { if (!cond) fails.push(label); };
+const within = (value, a, b) => value >= a - EPS && value <= b + EPS;
+const vals = (quad, key) => quad.map((v) => v[key]);
+const span = (quad, key) => Math.max(...vals(quad, key)) - Math.min(...vals(quad, key));
+const extent = (list, key) => [Math.min(...list.map((q) => Math.min(...vals(q, key)))),
+  Math.max(...list.map((q) => Math.max(...vals(q, key))))];
+const normal = (quad) => {
+  const [a, b, c] = quad;
+  const u = [b.x - a.x, b.y - a.y, b.z - a.z];
+  const w = [c.x - a.x, c.y - a.y, c.z - a.z];
+  return [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2],
+    u[0] * w[1] - u[1] * w[0]];
+};
+const inCell = (quad, x0, y0, z0, x1, y1, z1) => quad.every((v) =>
+  within(v.x, x0, x1) && within(v.y, y0, y1) && within(v.z, z0, z1));
+const byTile = (tile) => quads.filter((q) => q[0].tile === tile);
+const tileOf = (key, face = 1) => blockTiles.blocks[key][face];
+
+// ---------------------------------------------------------------- puerta
+const doorTiles = blockTiles.blocks.wooden_door;
+const doorQuads = quads.filter((q) => q[0].tile === doorTiles[0] || q[0].tile === doorTiles[1]);
+const lowerDoor = doorQuads.filter((q) => q[0].tile === doorTiles[0]);
+const upperDoor = doorQuads.filter((q) => q[0].tile === doorTiles[1]);
+ok(lowerDoor.length > 0 && upperDoor.length > 0, 'puerta: faltan quads inferiores/superiores');
+for (const q of doorQuads) {
+  ok(span(q, 'z') <= 3 / 16 + EPS, 'puerta: grosor mayor de 3/16');
+  ok(within(Math.min(...vals(q, 'z')), 2, 2 + 3 / 16), 'puerta: fuera del borde del bloque');
+}
+ok(Math.abs(extent(lowerDoor, 'z')[0] - extent(upperDoor, 'z')[0]) < EPS,
+  'puerta: la mitad superior no se alinea con la inferior');
+ok(!lowerDoor.some((q) => q.every((v) => Math.abs(v.x - 1) < EPS) && normal(q)[0] > 0.5),
+  'puerta: cara contra la piedra no culleada');
+
+// ---------------------------------------------------------------- flor y planta doble
+const poppyTile = tileOf('poppy');
+const flowerQuads = byTile(poppyTile);
+ok(flowerQuads.length === 4, `flor: ${flowerQuads.length} quads, se esperaban 4`);
+for (const q of flowerQuads) {
+  ok(within(span(q, 'x'), 0.75, 0.75) && within(span(q, 'z'), 0.75, 0.75),
+    'flor: el plano en cruz no mide 0.7');
+  ok(within(span(q, 'y'), 1, 1), 'flor: no ocupa el alto del bloque');
+}
+
+const tallTiles = blockTiles.blocks.tall_grass;
+ok(byTile(tallTiles[0]).length === 4, 'planta doble: la mitad superior no usa su textura');
+ok(byTile(tallTiles[2]).length === 4, 'planta doble: la mitad inferior no usa su textura');
+
+// ---------------------------------------------------------------- escaleras y losas
+const plankTile = blockTiles.blocks.oak_stairs[0];
+const stairQuads = quads.filter((q) => q[0].tile === plankTile && inCell(q, 2, 0, 0, 3, 1, 1));
+ok(stairQuads.length >= 12, `escalera: solo ${stairQuads.length} quads`);
+ok(within(extent(stairQuads, 'y')[0], 0, 0) && within(extent(stairQuads, 'y')[1], 1, 1),
+  'escalera: no ocupa justo el bloque');
+const stairSideV = new Set(stairQuads.filter((q) => Math.abs(normal(q)[1]) < 0.1)
+  .flatMap((q) => vals(q, 'v')));
+ok(stairSideV.has(0) && stairSideV.has(15),
+  'escalera: UV estirado (la textura no continúa entre los dos peldaños)');
+
+const slabLow = quads.filter((q) => q[0].tile === plankTile && inCell(q, 4, 0, 0, 5, 0.5, 1));
+const slabHigh = quads.filter((q) => q[0].tile === plankTile && inCell(q, 6, 0.5, 0, 7, 1, 1));
+ok(slabLow.length === 6 && slabHigh.length === 6, 'losa: número de quads inesperado');
+for (const q of slabLow.filter((q) => Math.abs(normal(q)[1]) < 0.1)) {
+  ok(Math.min(...vals(q, 'v')) >= 8, 'losa inferior: UV estirado');
+}
+for (const q of slabHigh.filter((q) => Math.abs(normal(q)[1]) < 0.1)) {
+  ok(Math.max(...vals(q, 'v')) <= 8, 'losa superior: UV estirado');
+}
+
+// ---------------------------------------------------------------- piezas delgadas
+const trapTile = blockTiles.blocks.trapdoor[0];
+const trap = byTile(trapTile).filter((q) => inCell(q, 3, 0, 2, 4, 1, 3));
+ok(trap.length > 0 && within(extent(trap, 'y')[1], 3 / 16, 3 / 16), 'trampilla: no es una tabla fina');
+
+const fence = quads.filter((q) => q[0].tile === plankTile && inCell(q, 5, 0, 2, 6, 1, 3));
+ok(fence.length > 0 && within(extent(fence, 'x')[1] - extent(fence, 'x')[0], 4 / 16, 4 / 16),
+  'valla aislada: el poste no mide 4/16');
+const fenceLink = quads.filter((q) => q[0].tile === plankTile && inCell(q, 14, 0, 2, 15, 1, 3));
+ok(fenceLink.length > fence.length && within(extent(fenceLink, 'x')[1] - extent(fenceLink, 'x')[0], 10 / 16, 10 / 16),
+  'valla conectada: no sale el travesaño hacia la piedra');
+
+const paneTile = tileOf('glass_pane');
+const pane = byTile(paneTile).filter((q) => inCell(q, 7, 0, 2, 8, 1, 3));
+ok(pane.length > 0 && within(extent(pane, 'x')[1] - extent(pane, 'x')[0], 2 / 16, 2 / 16),
+  'panel de cristal: no mide 2/16 de grosor');
+
+const wallTile = tileOf('cobblestone_wall');
+const wall = byTile(wallTile).filter((q) => inCell(q, 9, 0, 2, 10, 1, 3));
+ok(wall.length > 0 && within(extent(wall, 'x')[1] - extent(wall, 'x')[0], 8 / 16, 8 / 16),
+  'muro: el poste no mide 8/16');
+
+const torchTile = tileOf('torch');
+const torch = byTile(torchTile).filter((q) => inCell(q, 11, 0, 2, 12, 1, 3));
+ok(torch.length > 0 && within(extent(torch, 'y')[1], 10 / 16, 10 / 16),
+  'antorcha: altura inesperada');
+ok(within(extent(torch, 'x')[0], 11 + 7 / 16, 11 + 7 / 16) &&
+  within(extent(torch, 'x')[1], 11 + 9 / 16, 11 + 9 / 16), 'antorcha: no está centrada');
+
+const padTile = tileOf('waterlily');
+const pad = byTile(padTile).filter((q) => inCell(q, 14, 0, 0, 15, 1, 1));
+ok(pad.length > 0 && within(extent(pad, 'y')[1], 1 / 16, 1 / 16), 'nenúfar: no es una lámina fina');
+
+// ---------------------------------------------------------------- culling por cobertura
+const stoneTile = tileOf('stone');
+const stoneQuads = (x, z) => quads.filter((q) => q[0].tile === stoneTile &&
+  inCell(q, x, 0, z, x + 1, 1, z + 1));
+ok(stoneQuads(0, 4).length === 6, 'losa superior: tapó la cara de la piedra que no cubre');
+ok(stoneQuads(4, 4).length === 5, 'losa inferior: no tapó la cara inferior de la piedra');
+ok(quads.some((q) => q[0].tile === stoneTile &&
+  q.every((v) => Math.abs(v.x - 1) < EPS) && normal(q)[0] < -0.5),
+  'piedra junto a puerta: se perdió su cara lateral');
+
+// ---------------------------------------------------------------- piezas nuevas
+const tilesOf = (key) => [...new Set([blockTiles.blocks[key][0],
+  blockTiles.blocks[key][1], blockTiles.blocks[key][2]])];
+const cellQuads = (key, x, y0, z) => quads.filter((q) =>
+  tilesOf(key).includes(q[0].tile) && inCell(q, x, y0, z, x + 1, y0 + 1, z + 1));
+
+const vine = cellQuads('vine', 0, 16, 0);
+ok(vine.length > 0 && extent(vine, 'x')[0] >= 15 / 16 - EPS,
+  'enredadera: no está pegada a la pared');
+ok(within(extent(vine, 'y')[1] - extent(vine, 'y')[0], 1, 1), 'enredadera: no ocupa el alto');
+
+const bamboo = cellQuads('bamboo', 2, 16, 0);
+ok(within(extent(bamboo, 'x')[1] - extent(bamboo, 'x')[0], 2 / 16, 2 / 16),
+  'bambú: no es un poste de 2/16');
+
+const chain = cellQuads('chain', 4, 16, 0);
+ok(within(extent(chain, 'x')[1] - extent(chain, 'x')[0], 2 / 16, 2 / 16),
+  'cadena: no es un poste de 2/16');
+
+const lantern = cellQuads('lantern', 6, 16, 0);
+ok(lantern.length > 0 && extent(lantern, 'y')[0] >= 8 / 16 - EPS,
+  'farol: no cuelga del techo');
+
+const hopper = cellQuads('hopper', 8, 16, 0);
+ok(hopper.length > 0 && within(extent(hopper, 'y')[1], 16 + 11 / 16, 16 + 11 / 16),
+  'tolva: altura inesperada');
+
+const cauldron = cellQuads('cauldron', 10, 16, 0);
+ok(cauldron.length > 0 && within(extent(cauldron, 'x')[1] - extent(cauldron, 'x')[0], 1, 1),
+  'caldero: no ocupa el bloque');
+ok(cauldron.some((q) => Math.abs(Math.min(...vals(q, 'x')) - (10 + 14 / 16)) < EPS &&
+  normal(q)[0] < -0.5), 'caldero: no es hueco');
+
+const anvil = cellQuads('anvil', 12, 16, 0);
+ok(anvil.length > 0 && within(extent(anvil, 'y')[1], 17, 17), 'yunque: altura inesperada');
+
+const brewing = cellQuads('brewing_stand', 14, 16, 0);
+ok(brewing.length > 0 &&
+  extent(brewing, 'x')[1] - extent(brewing, 'x')[0] <= 8 / 16 + EPS,
+  'soporte de pociones: demasiado ancho');
+
+const campfire = cellQuads('campfire', 0, 16, 2);
+ok(campfire.length > 0 && extent(campfire, 'y')[1] <= 16 + 7 / 16 + EPS,
+  'fogata: demasiado alta');
+
+const candle = cellQuads('candle', 2, 16, 2);
+ok(candle.length > 0 && extent(candle, 'y')[1] <= 16 + 7 / 16 + EPS, 'vela: demasiado alta');
+
+const pickle = cellQuads('sea_pickle', 4, 16, 2);
+ok(pickle.length > 0 && extent(pickle, 'y')[1] <= 16 + 6 / 16 + EPS,
+  'pepinillo de mar: demasiado alto');
+
+const egg = cellQuads('turtle_egg', 6, 16, 2);
+ok(egg.length > 0 && within(extent(egg, 'x')[1] - extent(egg, 'x')[0], 6 / 16, 6 / 16),
+  'huevo: ancho inesperado');
+
+const drip = cellQuads('pointed_dripstone', 8, 16, 2);
+ok(drip.length > 0 && within(extent(drip, 'y')[1] - extent(drip, 'y')[0], 1, 1),
+  'estalagmita: no ocupa el alto');
+const dripTop = drip.filter((q) => Math.min(...vals(q, 'y')) >= 16 + 2 / 3 - EPS);
+const dripBottom = drip.filter((q) => Math.max(...vals(q, 'y')) <= 16 + 1 / 3 + EPS);
+ok(dripTop.length && dripBottom.length &&
+  (extent(dripTop, 'x')[1] - extent(dripTop, 'x')[0]) <
+  (extent(dripBottom, 'x')[1] - extent(dripBottom, 'x')[0]),
+  'estalagmita: no se afina hacia arriba');
+
+const petals = cellQuads('pink_petals', 10, 16, 2);
+ok(petals.length > 0 && within(extent(petals, 'y')[1], 16 + 1 / 16, 16 + 1 / 16),
+  'pétalos: no son una lámina');
+
+const wallLink = cellQuads('cobblestone_wall', 12, 16, 2);
+ok(wallLink.length > 0 && extent(wallLink, 'x')[1] >= 13 - EPS,
+  'muro conectado: la forma exacta no llega al borde');
+
+// ---------------------------------------------------------------- redstone y contenedores
+const Y3 = 32;
+const wire = cellQuads('redstone_wire', 0, Y3, 0);
+ok(wire.length === 1, `cable aislado: ${wire.length} quads, se esperaba el punto`);
+for (const q of wire) ok(span(q, 'y') < 0.01, 'cable: una pieza no es un plano');
+ok(within(extent(wire, 'x')[0], 0.25, 0.25) && within(extent(wire, 'x')[1], 0.75, 0.75),
+  'cable aislado: el punto no mide 8/16');
+
+const wireStone = cellQuads('redstone_wire', 2, Y3, 0);
+ok(wireStone.length >= 2 && extent(wireStone, 'x')[1] >= 2 + 0.99,
+  'cable junto a piedra: no llega al borde');
+ok(wireStone.some((q) => span(q, 'y') > 0.9),
+  'cable: no sube por la pared cuando hay cable encima');
+
+const wireMid = cellQuads('redstone_wire', 5, Y3, 0);
+ok(wireMid.length === 1 && within(extent(wireMid, 'z')[1] - extent(wireMid, 'z')[0], 1, 1),
+  'cable recto: no es una línea continua');
+// la textura de línea es horizontal (v constante a lo largo de u): v debe
+// depender solo de la coordenada perpendicular al eje del cable.
+// Este tramo va este-oeste, así que v no puede variar con x.
+const zToV = new Map();
+let wireUvAligned = true;
+for (const v of wireMid[0]) {
+  if (zToV.has(v.z) && zToV.get(v.z) !== v.v) wireUvAligned = false;
+  zToV.set(v.z, v.v);
+}
+ok(wireUvAligned, 'cable este-oeste: la textura de línea no sigue el eje');
+
+const wireNs = cellQuads('redstone_wire', 7, Y3, 1);
+ok(wireNs.length === 1, 'cable norte-sur: no es un tramo recto');
+// norte-sur: v debe depender solo de x (la textura va girada 90°)
+const xToV = new Map();
+let wireNsAligned = true;
+for (const v of wireNs[0]) {
+  if (xToV.has(v.x) && xToV.get(v.x) !== v.v) wireNsAligned = false;
+  xToV.set(v.x, v.v);
+}
+ok(wireNsAligned, 'cable norte-sur: la textura de línea no está girada con el eje');
+
+const shulker = cellQuads('shulker_box', 8, Y3, 0);
+ok(shulker.length > 0 && within(extent(shulker, 'y')[1], Y3 + 1, Y3 + 1) &&
+  shulker.some((q) => within(Math.min(...vals(q, 'y')), Y3 + 0.5, Y3 + 0.5)),
+  'caja de shulker: no tiene tapa alta');
+
+const slime = cellQuads('slime', 10, Y3, 0);
+ok(slime.some((q) => within(Math.min(...vals(q, 'x')) - 10, 3 / 16, 3 / 16)),
+  'slime: falta la caja interior');
+
+const dragonEgg = cellQuads('dragon_egg', 12, Y3, 0);
+ok(dragonEgg.length > 20 && within(extent(dragonEgg, 'y')[1], Y3 + 1, Y3 + 1),
+  'huevo de dragón: altura inesperada');
+const eggTop = dragonEgg.filter((q) => Math.min(...vals(q, 'y')) >= Y3 + 15 / 16 - EPS &&
+  Math.max(...vals(q, 'y')) >= Y3 + 1 - EPS);
+ok(eggTop.length > 0 && extent(eggTop, 'x')[1] - extent(eggTop, 'x')[0] <= 4 / 16 + EPS,
+  'huevo de dragón: la cima no se afina');
+
+const frame = cellQuads('frame', 14, Y3, 0);
+ok(frame.length > 0 && extent(frame, 'z')[1] >= 0.99, 'marco: no está pegado a la pared');
+for (const q of frame) ok(span(q, 'z') <= 1 / 16 + EPS, 'marco: demasiado grueso');
+
+const shelf = cellQuads('chiseled_bookshelf', 0, Y3, 2);
+ok(shelf.some((q) => Math.max(...vals(q, 'z')) <= 2 + 1 / 16 + EPS &&
+  Math.min(...vals(q, 'z')) >= 2 - EPS), 'estantería tallada: faltan los libros al frente');
+
+const beacon = cellQuads('beacon', 2, Y3, 2);
+ok(beacon.some((q) => Math.min(...vals(q, 'x')) >= 2 + 3 / 16 - EPS &&
+  Math.max(...vals(q, 'y')) > Y3 + 3 / 16), 'faro: falta el núcleo interior');
+
+const ghast = cellQuads('dried_ghast', 4, Y3, 2);
+ok(ghast.length > 0 && within(extent(ghast, 'y')[1], Y3 + 10 / 16, Y3 + 10 / 16),
+  'ghast seco: altura inesperada');
+ok(ghast.some((q) => Math.min(...vals(q, 'x')) <= 4 + EPS), 'ghast seco: faltan tentáculos');
+
+const endPortal = cellQuads('end_portal', 6, Y3, 2);
+ok(endPortal.length === 1 && within(endPortal[0][0].y, Y3 + 12 / 16, Y3 + 12 / 16),
+  'portal del End: no es un plano a 12/16');
+ok(within(extent(endPortal, 'x')[1] - extent(endPortal, 'x')[0], 1, 1),
+  'portal del End: no cubre el bloque');
+
+const enchant = cellQuads('enchanting_table', 8, Y3, 2);
+ok(enchant.length > 0 && within(extent(enchant, 'y')[1], Y3 + 15 / 16, Y3 + 15 / 16),
+  'mesa de encantamientos: altura inesperada');
+
+const repeater = cellQuads('unpowered_repeater', 10, Y3, 2);
+ok(repeater.length > 0 && within(extent(repeater, 'y')[1], Y3 + 6 / 16, Y3 + 6 / 16),
+  'repetidor: altura inesperada');
+const repTorches = repeater.filter((q) => Math.min(...vals(q, 'y')) >= Y3 + 2 / 16 - EPS);
+ok(repTorches.length > 0 && extent(repTorches, 'x')[1] > 10.5,
+  'repetidor: las antorchas no siguen el eje este-oeste');
+
+const comparator = cellQuads('unpowered_comparator', 12, Y3, 2);
+ok(comparator.length > 0 && within(extent(comparator, 'y')[1], Y3 + 6 / 16, Y3 + 6 / 16),
+  'comparador: altura inesperada');
+
+const honey = cellQuads('honey_block', 14, Y3, 2);
+ok(honey.some((q) => Math.min(...vals(q, 'x')) >= 14 + 1 / 16 - EPS),
+  'miel: falta la caja interior');
+
+const hangingSign = cellQuads('oak_hanging_sign', 15, Y3, 0);
+ok(hangingSign.some((q) => Math.min(...vals(q, 'y')) < Y3 + 10 / 16 - EPS) &&
+  hangingSign.some((q) => Math.max(...vals(q, 'y')) >= Y3 + 1 - EPS),
+  'cartel colgante: faltan tabla o cadenas');
+
+// ---------------------------------------------------------------- resultado
+if (fails.length) {
+  console.error(`FALLO mesher: ${fails.length}`);
+  for (const f of fails) console.error('  -', f);
+  process.exit(1);
+}
+console.log('OK mesher: cubos, losas, escaleras, puertas, flores/plantas dobles, ' +
+  'vallas, muros, paneles, antorchas, mobiliario y decorativas, y culling por cobertura');

@@ -45,6 +45,14 @@ function forwardVector(yaw, pitch) {
   return [Math.sin(yaw) * cp, Math.sin(pitch), -Math.cos(yaw) * cp];
 }
 
+// Dirección fija del sol (unitaria): alto y hacia el noroeste, como referencia
+// visual de orientación mientras se vuela.
+const SUN = (() => {
+  const v = [-0.42, 0.58, -0.7];
+  const l = Math.hypot(v[0], v[1], v[2]);
+  return [v[0] / l, v[1] / l, v[2] / l];
+})();
+
 const WORLD_VS = `#version 300 es
 in uint aPos;
 in uint aUV;
@@ -52,7 +60,12 @@ in vec4 aColor;
 uniform mat4 uViewProj;
 uniform vec3 uOffset;
 uniform vec3 uCam;
-flat out uint vTile;
+uniform float uCols;
+uniform float uPitch;
+uniform float uPad;
+flat out vec2 vTilePos;
+flat out float vRepU;
+flat out float vRepV;
 out vec2 vLocal;
 out float vShade;
 out vec3 vColor;
@@ -64,40 +77,52 @@ void main() {
                     float((aPos >> 9) & 511u)) / 16.0;
   vec3 world = local + uOffset;
   gl_Position = uViewProj * vec4(world, 1.0);
-  vTile = aUV & 4095u;
+  // origen del tile calculado una vez por vértice, no por fragmento
+  float tile = float(aUV & 4095u);
+  vTilePos = vec2(mod(tile, uCols), floor(tile / uCols)) * uPitch + uPad;
+  // repeticiones de textura para caras fusionadas (greedy)
+  vRepU = float((aUV >> 28) & 15u) + 1.0;
+  vRepV = floor(aColor.a * 255.0 + 0.5) + 1.0;
   vLocal = vec2(float((aUV >> 12) & 15u), float((aUV >> 16) & 15u)) / 15.0;
   vShade = float((aUV >> 20) & 255u) / 255.0;
   vColor = aColor.rgb;
   vDist = length(world - uCam);
 }`;
 
-const WORLD_FS = `#version 300 es
+const WORLD_FS_COMMON = `#version 300 es
 precision mediump float;
-flat in uint vTile;
+flat in vec2 vTilePos;
+flat in float vRepU;
+flat in float vRepV;
 in vec2 vLocal;
 in float vShade;
 in vec3 vColor;
 in float vDist;
 uniform sampler2D uAtlas;
 uniform vec2 uAtlasSize;
-uniform float uCols;
 uniform float uTile;
-uniform float uPitch;
-uniform float uPad;
 uniform float uAlpha;
 uniform float uFogNear;
 uniform float uFogFar;
 uniform vec3 uFogColor;
 out vec4 outColor;
 void main() {
-  float tileIndex = float(vTile);
-  float tx = mod(tileIndex, uCols) * uPitch + uPad;
-  float ty = floor(tileIndex / uCols) * uPitch + uPad;
-  // centro de téxel: evita muestrear el tile vecino en los bordes (u=1, v=1)
-  vec2 texel = vLocal * (uTile - 1.0) + 0.5;
-  vec2 uv = (vec2(tx, ty) + texel) / uAtlasSize;
+  // centro de téxel dentro del tile, con repetición para quads fusionados
+  vec2 local = fract(vLocal * vec2(vRepU, vRepV));
+  vec2 texel = local * (uTile - 1.0) + 0.5;
+  vec2 uv = (vTilePos + texel) / uAtlasSize;
   vec4 tex = texture(uAtlas, uv);
-  if (uAlpha > 0.95 && tex.a < 0.5) discard;
+`;
+
+// Pase opaco: SIN discard para no perder el early-z (clave en GPU móvil).
+const WORLD_FS = WORLD_FS_COMMON + `  vec3 rgb = tex.rgb * vShade * vColor;
+  float fog = clamp((vDist - uFogNear) / max(1.0, uFogFar - uFogNear), 0.0, 1.0);
+  rgb = mix(rgb, uFogColor, fog);
+  outColor = vec4(rgb, tex.a * uAlpha);
+}`;
+
+// Pase de recorte (hojas, cristal, plantas...): aquí sí hace falta descartar.
+const WORLD_FS_CUTOUT = WORLD_FS_COMMON + `  if (tex.a < 0.5) discard;
   vec3 rgb = tex.rgb * vShade * vColor;
   float fog = clamp((vDist - uFogNear) / max(1.0, uFogFar - uFogNear), 0.0, 1.0);
   rgb = mix(rgb, uFogColor, fog);
@@ -119,10 +144,22 @@ in vec2 vPos;
 uniform vec3 uHorizon;
 uniform vec3 uZenith;
 uniform float uPitch;
+uniform vec2 uSun;
+uniform float uAspect;
 out vec4 outColor;
 void main() {
   float t = clamp(vPos.y + uPitch * 0.35, 0.0, 1.0);
   vec3 col = mix(uHorizon, uZenith, pow(t, 0.8));
+  // sol: disco + halo suaves, proyectado por la CPU a coordenadas de pantalla
+  vec2 p = vPos * 2.0 - 1.0;
+  vec2 s = uSun;
+  p.x *= uAspect;
+  s.x *= uAspect;
+  float d = length(p - s);
+  float glow = exp(-d * d * 9.0);
+  float disc = 1.0 - smoothstep(0.03, 0.055, d);
+  col += vec3(1.0, 0.86, 0.6) * glow * 0.16;
+  col = mix(col, vec3(1.0, 0.95, 0.8), disc * 0.9);
   outColor = vec4(col, 1.0);
 }`;
 
@@ -157,53 +194,89 @@ const DIRS = [
   [0, 1, 0, 3, 2],
   [0, -1, 0, 2, 3],
 ];
+// La misma tabla en plano: el BFS de oclusión la recorre miles de veces por
+// actualización y desestructurar arrays allí generaba basura constante.
+const DIRS_FLAT = new Int8Array(DIRS.flat());
+
+// Rachas contiguas de secciones visibles: dibujar solo esas secciones evita
+// mandar a la GPU todo el chunk cuando el BFS solo alcanza una franja.
+const RUN_START = new Int32Array(24);
+const RUN_QUADS = new Int32Array(24);
+function sectionRuns(counts, mask) {
+  let n = 0, before = 0, i = 0;
+  while (i < 24) {
+    if (!(counts[i] && (mask & (1 << i)))) { before += counts[i]; i++; continue; }
+    const start = before;
+    let quads = 0;
+    while (i < 24 && counts[i] && (mask & (1 << i))) {
+      quads += counts[i]; before += counts[i]; i++;
+    }
+    RUN_START[n] = start;
+    RUN_QUADS[n] = quads;
+    n++;
+  }
+  return n;
+}
 
 export class Renderer {
   constructor(canvas, atlas) {
     const gl = canvas.getContext('webgl2', {
-      alpha: false, antialias: false, depth: true, preserveDrawingBuffer: false,
+      alpha: false, antialias: false, depth: true, stencil: false,
+      preserveDrawingBuffer: false, desynchronized: true,
       powerPreference: 'high-performance',
     });
     if (!gl) throw new Error('WebGL2 no disponible');
     this.gl = gl;
     this.canvas = canvas;
+    // en pantallas táctiles el DPR alto multiplica el fill-rate sin aportar
+    // detalle útil: se limita más y la resolución dinámica hace el resto
+    const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+    this.maxDpr = coarse ? 1.25 : 1.5;
+    this.resScale = coarse ? 0.9 : 1;
     this.chunks = new Map();
     this.grid = new Map(); // clave de chunk -> entry (para el BFS de oclusión)
     this._visVersion = 0;
     this._visCache = { key: null, visited: null };
     this.maxChunks = 220;
-    this.resScale = 1;
     this.sharedEbo = { u16: null, u32: null };
     this.sharedIndexBytes = 0;
     this.prog = program(gl, WORLD_VS, WORLD_FS);
+    this.cutoutProg = program(gl, WORLD_VS, WORLD_FS_CUTOUT);
     this.skyProg = program(gl, SKY_VS, SKY_FS);
-    this.loc = {
-      viewProj: gl.getUniformLocation(this.prog, 'uViewProj'),
-      offset: gl.getUniformLocation(this.prog, 'uOffset'),
-      cam: gl.getUniformLocation(this.prog, 'uCam'),
-      atlas: gl.getUniformLocation(this.prog, 'uAtlas'),
-      atlasSize: gl.getUniformLocation(this.prog, 'uAtlasSize'),
-      cols: gl.getUniformLocation(this.prog, 'uCols'),
-      tile: gl.getUniformLocation(this.prog, 'uTile'),
-      pitch: gl.getUniformLocation(this.prog, 'uPitch'),
-      pad: gl.getUniformLocation(this.prog, 'uPad'),
-      alpha: gl.getUniformLocation(this.prog, 'uAlpha'),
-      fogNear: gl.getUniformLocation(this.prog, 'uFogNear'),
-      fogFar: gl.getUniformLocation(this.prog, 'uFogFar'),
-      fogColor: gl.getUniformLocation(this.prog, 'uFogColor'),
-    };
+    this.loc = this._worldLocations(this.prog);
+    this.cutLoc = this._worldLocations(this.cutoutProg);
     this.skyLoc = {
       horizon: gl.getUniformLocation(this.skyProg, 'uHorizon'),
       zenith: gl.getUniformLocation(this.skyProg, 'uZenith'),
       pitch: gl.getUniformLocation(this.skyProg, 'uPitch'),
+      sun: gl.getUniformLocation(this.skyProg, 'uSun'),
+      aspect: gl.getUniformLocation(this.skyProg, 'uAspect'),
     };
     this.atlasMeta = null;
     this.atlasTex = gl.createTexture();
+    // ¿Rasterizador software? (llvmpipe/SwiftShader en equipos sin GPU para
+    // el navegador): el filtrado trilineal y el anisotrópico se vuelven caros
+    // y apenas aportan; en GPU real sí se activan.
+    this.softwareGL = false;
+    try {
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+      const gpu = String(dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)
+        : gl.getParameter(gl.RENDERER));
+      this.softwareGL = /llvmpipe|softpipe|swiftshader|software/i.test(gpu);
+    } catch { /* sin información del renderer */ }
     this.skyVao = gl.createVertexArray();
     this._proj = new Float32Array(16);
     this._view = new Float32Array(16);
     this._viewProj = new Float32Array(16);
     this._visible = [];
+    this._cssW = 0;
+    this._cssH = 0;
+    this._sizeDirty = true;
+    this._visCamKey = null;
+    this._visLast = 0;
+    this._atlasVersion = 0;
+    this._lastDraw = null;
+    this._lastInfo = null;
     this._aPos = gl.getAttribLocation(this.prog, 'aPos');
     this._aUV = gl.getAttribLocation(this.prog, 'aUV');
     this._aColor = gl.getAttribLocation(this.prog, 'aColor');
@@ -214,29 +287,86 @@ export class Renderer {
     gl.frontFace(gl.CCW);
   }
 
+  _worldLocations(p) {
+    const gl = this.gl;
+    return {
+      viewProj: gl.getUniformLocation(p, 'uViewProj'),
+      offset: gl.getUniformLocation(p, 'uOffset'),
+      cam: gl.getUniformLocation(p, 'uCam'),
+      atlas: gl.getUniformLocation(p, 'uAtlas'),
+      atlasSize: gl.getUniformLocation(p, 'uAtlasSize'),
+      cols: gl.getUniformLocation(p, 'uCols'),
+      tile: gl.getUniformLocation(p, 'uTile'),
+      pitch: gl.getUniformLocation(p, 'uPitch'),
+      pad: gl.getUniformLocation(p, 'uPad'),
+      alpha: gl.getUniformLocation(p, 'uAlpha'),
+      fogNear: gl.getUniformLocation(p, 'uFogNear'),
+      fogFar: gl.getUniformLocation(p, 'uFogFar'),
+      fogColor: gl.getUniformLocation(p, 'uFogColor'),
+    };
+  }
+
+  _setWorldUniforms(loc, { viewProj, eye, fogColor, far, fogNear, fogFar }) {
+    const gl = this.gl;
+    const m = this.atlasMeta;
+    gl.uniform1i(loc.atlas, 0);
+    gl.uniformMatrix4fv(loc.viewProj, false, viewProj);
+    gl.uniform3f(loc.cam, eye[0], eye[1], eye[2]);
+    gl.uniform2f(loc.atlasSize, m.width, m.height);
+    gl.uniform1f(loc.cols, m.cols);
+    gl.uniform1f(loc.tile, m.tile);
+    gl.uniform1f(loc.pitch, m.pitch);
+    gl.uniform1f(loc.pad, m.pad);
+    gl.uniform1f(loc.fogNear, fogNear);
+    gl.uniform1f(loc.fogFar, fogFar);
+    gl.uniform3f(loc.fogColor, fogColor[0], fogColor[1], fogColor[2]);
+  }
+
   setAtlas(image, meta) {
     const gl = this.gl;
     this.atlasMeta = meta;
     gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
     gl.generateMipmap(gl.TEXTURE_2D);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_LINEAR);
+    // interpolación entre niveles de mip: el pixel-art de cerca sigue en
+    // NEAREST y solo se suaviza la transición lejana (menos parpadeo al volar)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER,
+      this.softwareGL ? gl.NEAREST_MIPMAP_NEAREST : gl.NEAREST_MIPMAP_LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 2);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    // filtrado anisotrópico: las caras casi rasantes (suelo al volar) dejan de
+    // emborronarse sin coste apreciable en GPU móvil
+    const aniso = this.softwareGL ? null : (gl.getExtension('EXT_texture_filter_anisotropic') ||
+      gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic'));
+    if (aniso) {
+      const max = gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT);
+      gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, max));
+    }
+    this._atlasVersion++;
   }
 
   resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5) * (this.resScale || 1);
-    const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
-    const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
+    // leer clientWidth fuerza layout: solo se hace cuando algo cambió
+    if (this._sizeDirty) {
+      this._cssW = this.canvas.clientWidth;
+      this._cssH = this.canvas.clientHeight;
+      this._sizeDirty = false;
+    }
+    const dpr = Math.min(window.devicePixelRatio || 1, this.maxDpr) * (this.resScale || 1);
+    const w = Math.max(1, Math.floor(this._cssW * dpr));
+    const h = Math.max(1, Math.floor(this._cssH * dpr));
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
+      this.gl.viewport(0, 0, w, h);
     }
-    this.gl.viewport(0, 0, w, h);
     return { width: w, height: h };
+  }
+
+  markResized() {
+    this._sizeDirty = true;
   }
 
   // Un único EBO con el patrón 0,1,2, 0,2,3 repetido sirve para todos los
@@ -290,6 +420,9 @@ export class Renderer {
     gl.bindVertexArray(null);
     return {
       vao, vbo, count: data.quads * 6,
+      quads: data.quads,
+      cutout: data.cutout || 0,
+      secQuads: data.secQuads || null,
       type: data.indexType === 'u16' ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT,
       bytes: data.vertices.byteLength,
       vertexCount: data.vertices.length / 3,
@@ -315,12 +448,17 @@ export class Renderer {
     return (cx + 32768) * 65536 + (cz + 32768);
   }
 
-  setChunk(key, cx, cz, solid, liquid, minY = -64, maxY = 320, sec = null) {
+  static VIS_THROTTLE = 180;
+  static MAX_RUNS = 4;
+
+  setChunk(key, cx, cz, solid, liquid, minY = -64, maxY = 320, sec = null, secCut = null) {
     this.removeChunk(key);
     if ((!solid || !solid.quads) && (!liquid || !liquid.quads)) return;
     const entry = {
       cx, cz, minY, maxY, solid: null, liquid: null,
       sec: sec ? new Uint8Array(sec) : null,
+      secCut: secCut ? new Uint32Array(secCut) : null,
+      mask: 0xFFFFFF,
     };
     if (solid && solid.quads) entry.solid = this._uploadMesh(solid);
     if (liquid && liquid.quads) entry.liquid = this._uploadMesh(liquid);
@@ -360,8 +498,17 @@ export class Renderer {
     // cámara incrustada en un bloque opaco: el mesher culla las caras internas
     // y se vería el exterior a través de la roca; mejor desactivar la oclusión
     if (start.sec[sy0] & 64) return null;
-    const cacheKey = `${cx0},${cz0},${sy0},${R},${this._visVersion}`;
-    if (this._visCache.key === cacheKey) return this._visCache.visited;
+    const camKey = `${cx0},${cz0},${sy0},${R}`;
+    if (this._visCache.key === camKey + ':' + this._visVersion) {
+      return this._visCache.visited;
+    }
+    // Mientras llegan chunks nuevos el BFS se recalcula como mucho cada
+    // VIS_THROTTLE ms: antes se repetía en cada frame de streaming.
+    const now = performance.now();
+    if (this._visCamKey === camKey && this._visCache.visited &&
+        now - this._visLast < Renderer.VIS_THROTTLE) {
+      return this._visCache.visited;
+    }
 
     const visited = new Map(); // clave de chunk -> máscara de 24 secciones
     const queued = new Set(); // clave*24+sy ya pendientes de expandir
@@ -390,26 +537,27 @@ export class Renderer {
     push(cx0, cz0, sy0);
     // si la cámara está incrustada en una sección opaca, las vecinas inmediatas
     // siguen siendo visibles: arranque conservador
-    for (const [dx, dz, dy] of DIRS) {
-      const ny = sy0 + dy;
+    for (let d = 0; d < 6; d++) {
+      const o = d * 5;
+      const ny = sy0 + DIRS_FLAT[o + 2];
       if (ny < 0 || ny > 23) continue;
-      push(cx0 + dx, cz0 + dz, ny);
+      push(cx0 + DIRS_FLAT[o], cz0 + DIRS_FLAT[o + 1], ny);
     }
 
     while (queue.length) {
       const sy = queue.pop(), cz = queue.pop(), cx = queue.pop();
       const open = openOf(cx, cz, sy) | (sy === sy0 && cx === cx0 && cz === cz0 ? 63 : 0);
       for (let d = 0; d < 6; d++) {
-        const dir = DIRS[d];
-        if (!(open & (1 << dir[3]))) continue;
-        const ny = sy + dir[2];
+        const o = d * 5;
+        if (!(open & (1 << DIRS_FLAT[o + 3]))) continue;
+        const ny = sy + DIRS_FLAT[o + 2];
         if (ny < 0 || ny > 23) continue;
-        const nx = cx + dir[0], nz = cz + dir[1];
+        const nx = cx + DIRS_FLAT[o], nz = cz + DIRS_FLAT[o + 1];
         if (Math.abs(nx - cx0) > R || Math.abs(nz - cz0) > R) continue;
         const entry = this.grid.get(Renderer.chunkKey(nx, nz));
         if (!entry) continue;
         const opaque = entry.sec && (entry.sec[ny] & 64);
-        if (!opaque && (openOf(nx, nz, ny) & (1 << dir[4]))) {
+        if (!opaque && (openOf(nx, nz, ny) & (1 << DIRS_FLAT[o + 4]))) {
           push(nx, nz, ny); // visible y atravesable
         } else {
           mark(nx, nz, ny); // visible pero sin propagar (muro opaco)
@@ -417,8 +565,10 @@ export class Renderer {
       }
     }
 
-    this._visCache.key = cacheKey;
+    this._visCache.key = camKey + ':' + this._visVersion;
     this._visCache.visited = visited;
+    this._visCamKey = camKey;
+    this._visLast = now;
     return visited;
   }
 
@@ -436,35 +586,49 @@ export class Renderer {
     const { width, height } = this.resize();
     const fogColor = opts.fogColor || [0.62, 0.78, 0.95];
     const far = opts.far || 256;
+    const fov = opts.fov || 70;
+    const fogOn = opts.fog !== false;
+    const maxChunks = opts.maxChunks || this.maxChunks || 220;
+    // Repintar cuando nada cambió gasta GPU y batería sin aportar un píxel:
+    // se reutiliza el último frame si cámara, tamaño, ajustes y chunks siguen igual.
+    const last = this._lastDraw;
+    if (!opts.force && last &&
+        last.x === camera.x && last.y === camera.y && last.z === camera.z &&
+        last.yaw === camera.yaw && last.pitch === camera.pitch &&
+        last.fov === fov && last.far === far && last.fog === fogOn &&
+        last.max === maxChunks &&
+        last.fc0 === fogColor[0] && last.fc1 === fogColor[1] && last.fc2 === fogColor[2] &&
+        last.w === width && last.h === height && last.res === this.resScale &&
+        last.vis === this._visVersion && last.atlas === this._atlasVersion) {
+      return this._lastInfo;
+    }
     const fwd = forwardVector(camera.yaw, camera.pitch);
     const eye = [camera.x, camera.y, camera.z];
     const view = lookAt(this._view, eye,
       [eye[0] + fwd[0], eye[1] + fwd[1], eye[2] + fwd[2]], [0, 1, 0]);
-    const proj = perspective(this._proj, (opts.fov || 70) * Math.PI / 180,
+    const proj = perspective(this._proj, fov * Math.PI / 180,
       width / height, 0.08, far * 1.6);
     const viewProj = mul(this._viewProj, proj, view);
 
     gl.clearColor(fogColor[0], fogColor[1], fogColor[2], 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-    gl.useProgram(this.prog);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
-    gl.uniform1i(this.loc.atlas, 0);
-    gl.uniformMatrix4fv(this.loc.viewProj, false, viewProj);
-    gl.uniform3f(this.loc.cam, eye[0], eye[1], eye[2]);
-    gl.uniform2f(this.loc.atlasSize, this.atlasMeta.width, this.atlasMeta.height);
-    gl.uniform1f(this.loc.cols, this.atlasMeta.cols);
-    gl.uniform1f(this.loc.tile, this.atlasMeta.tile);
-    gl.uniform1f(this.loc.pitch, this.atlasMeta.pitch);
-    gl.uniform1f(this.loc.pad, this.atlasMeta.pad);
-    gl.uniform1f(this.loc.fogNear, far * 0.55);
-    gl.uniform1f(this.loc.fogFar, far);
-    gl.uniform3f(this.loc.fogColor, fogColor[0], fogColor[1], fogColor[2]);
+    const common = {
+      viewProj, eye, fogColor, far,
+      fogNear: fogOn ? far * 0.55 : 1e9,
+      fogFar: fogOn ? far : 1e9,
+    };
+    gl.useProgram(this.prog);
+    this._setWorldUniforms(this.loc, common);
+    gl.useProgram(this.cutoutProg);
+    this._setWorldUniforms(this.cutLoc, common);
+    gl.useProgram(this.prog);
 
     const right = [Math.cos(camera.yaw), 0, Math.sin(camera.yaw)];
     const up = cross(right, fwd);
-    const tanY = Math.tan((opts.fov || 70) * Math.PI / 360);
+    const tanY = Math.tan(fov * Math.PI / 360);
     const tanX = tanY * (width / height);
 
     const visible = this._visible;
@@ -473,10 +637,14 @@ export class Renderer {
     const fx = fwd[0], fy = fwd[1], fz = fwd[2];
     const rx = right[0], rz = right[2];
     const ux = up[0], uy = up[1], uz = up[2];
+    // constantes del frustum fuera del bucle
+    const rx2 = 8 * Math.abs(rx) + 8 * Math.abs(rz);
     for (const entry of this.chunks.values()) {
+      entry.mask = 0xFFFFFF;
       if (visited) {
         const mask = visited.get(Renderer.chunkKey(entry.cx, entry.cz));
         if (mask === undefined) continue;
+        entry.mask = mask;
         const sLo = Math.max(0, Math.floor(entry.minY / 16) + 4);
         const sHi = Math.min(23, Math.floor((entry.maxY - 1) / 16) + 4);
         if (((mask >>> sLo) & ((1 << (sHi - sLo + 1)) - 1)) === 0) continue;
@@ -486,7 +654,6 @@ export class Renderer {
       const relz = entry.cz * 16 + 8 - eye[2];
       const hy = Math.max(8, (entry.maxY - entry.minY) / 2);
       const depth = relx * fx + rely * fy + relz * fz;
-      const rx2 = 8 * Math.abs(rx) + 8 * Math.abs(rz);
       const ry2 = 8 * Math.abs(ux) + hy * Math.abs(uy) + 8 * Math.abs(uz);
       const rz2 = 8 * Math.abs(fx) + hy * Math.abs(fy) + 8 * Math.abs(fz);
       const px = relx * rx + relz * rz;
@@ -499,16 +666,66 @@ export class Renderer {
     }
     // de cerca a lejos para el pase opaco (early-z); el líquido se dibuja al revés
     visible.sort((a, b) => a.depth - b.depth);
-    const maxChunks = opts.maxChunks || this.maxChunks || 220;
     if (visible.length > maxChunks) visible.length = maxChunks;
 
+    // Pase 1: geometría opaca sin descartes (early-z intacto).
     gl.uniform1f(this.loc.alpha, 1.0);
     for (let i = 0; i < visible.length; i++) {
       const entry = visible[i];
-      if (!entry.solid) continue;
+      const mesh = entry.solid;
+      if (!mesh) continue;
+      const maxQuads = mesh.quads - mesh.cutout;
+      if (!maxQuads) continue;
+      if (!mesh.secQuads || entry.mask === 0xFFFFFF) {
+        gl.uniform3f(this.loc.offset, entry.cx * 16, 0, entry.cz * 16);
+        gl.bindVertexArray(mesh.vao);
+        gl.drawElements(gl.TRIANGLES, maxQuads * 6, mesh.type, 0);
+        continue;
+      }
+      const runs = sectionRuns(mesh.secQuads, entry.mask);
+      if (!runs) continue;
       gl.uniform3f(this.loc.offset, entry.cx * 16, 0, entry.cz * 16);
-      gl.bindVertexArray(entry.solid.vao);
-      gl.drawElements(gl.TRIANGLES, entry.solid.count, entry.solid.type, 0);
+      gl.bindVertexArray(mesh.vao);
+      if (runs > Renderer.MAX_RUNS) {
+        gl.drawElements(gl.TRIANGLES, maxQuads * 6, mesh.type, 0);
+      } else {
+        const size = mesh.type === gl.UNSIGNED_SHORT ? 2 : 4;
+        for (let k = 0; k < runs; k++) {
+          gl.drawElements(gl.TRIANGLES, RUN_QUADS[k] * 6, mesh.type,
+            RUN_START[k] * 6 * size);
+        }
+      }
+    }
+
+    // Pase 2: recortes con alfa (hojas, cristal, plantas), mismo VAO: los
+    // quads de recorte van al final del buffer de vértices.
+    gl.useProgram(this.cutoutProg);
+    gl.uniform1f(this.cutLoc.alpha, 1.0);
+    for (let i = 0; i < visible.length; i++) {
+      const entry = visible[i];
+      const mesh = entry.solid;
+      if (!mesh || !mesh.cutout) continue;
+      const base = mesh.quads - mesh.cutout;
+      if (!entry.secCut || entry.mask === 0xFFFFFF) {
+        const size = mesh.type === gl.UNSIGNED_SHORT ? 2 : 4;
+        gl.uniform3f(this.cutLoc.offset, entry.cx * 16, 0, entry.cz * 16);
+        gl.bindVertexArray(mesh.vao);
+        gl.drawElements(gl.TRIANGLES, mesh.cutout * 6, mesh.type, base * 6 * size);
+        continue;
+      }
+      const runs = sectionRuns(entry.secCut, entry.mask);
+      if (!runs) continue;
+      gl.uniform3f(this.cutLoc.offset, entry.cx * 16, 0, entry.cz * 16);
+      gl.bindVertexArray(mesh.vao);
+      const size = mesh.type === gl.UNSIGNED_SHORT ? 2 : 4;
+      if (runs > Renderer.MAX_RUNS) {
+        gl.drawElements(gl.TRIANGLES, mesh.cutout * 6, mesh.type, base * 6 * size);
+      } else {
+        for (let k = 0; k < runs; k++) {
+          gl.drawElements(gl.TRIANGLES, RUN_QUADS[k] * 6, mesh.type,
+            (base + RUN_START[k]) * 6 * size);
+        }
+      }
     }
 
     // cielo al final del pase opaco: con test de profundidad solo rellena los
@@ -520,6 +737,16 @@ export class Renderer {
     gl.uniform3f(this.skyLoc.horizon, fogColor[0], fogColor[1], fogColor[2]);
     gl.uniform3f(this.skyLoc.zenith, 0.25, 0.48, 0.86);
     gl.uniform1f(this.skyLoc.pitch, camera.pitch);
+    // posición del sol en NDC: si queda a la espalda se manda lejos para que
+    // el halo no aparezca por el borde contrario de la pantalla
+    const sunDepth = SUN[0] * fx + SUN[1] * fy + SUN[2] * fz;
+    let sunX = 10, sunY = 10;
+    if (sunDepth > 0.05) {
+      sunX = (SUN[0] * rx + SUN[2] * rz) / (sunDepth * tanX);
+      sunY = (SUN[0] * ux + SUN[1] * uy + SUN[2] * uz) / (sunDepth * tanY);
+    }
+    gl.uniform2f(this.skyLoc.sun, sunX, sunY);
+    gl.uniform1f(this.skyLoc.aspect, width / height);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.depthFunc(gl.LESS);
     gl.depthMask(true);
@@ -529,18 +756,48 @@ export class Renderer {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
+    // el agua se ve desde ambos lados (bajo el agua la superficie no debe
+    // desaparecer por el culling de caras traseras)
+    gl.disable(gl.CULL_FACE);
     gl.uniform1f(this.loc.alpha, 0.72);
     for (let i = visible.length - 1; i >= 0; i--) {
       const entry = visible[i];
-      if (!entry.liquid) continue;
+      const mesh = entry.liquid;
+      if (!mesh) continue;
+      if (!mesh.secQuads || entry.mask === 0xFFFFFF) {
+        gl.uniform3f(this.loc.offset, entry.cx * 16, 0, entry.cz * 16);
+        gl.bindVertexArray(mesh.vao);
+        gl.drawElements(gl.TRIANGLES, mesh.quads * 6, mesh.type, 0);
+        continue;
+      }
+      const runs = sectionRuns(mesh.secQuads, entry.mask);
+      if (!runs) continue;
       gl.uniform3f(this.loc.offset, entry.cx * 16, 0, entry.cz * 16);
-      gl.bindVertexArray(entry.liquid.vao);
-      gl.drawElements(gl.TRIANGLES, entry.liquid.count, entry.liquid.type, 0);
+      gl.bindVertexArray(mesh.vao);
+      if (runs > Renderer.MAX_RUNS) {
+        gl.drawElements(gl.TRIANGLES, mesh.quads * 6, mesh.type, 0);
+      } else {
+        const size = mesh.type === gl.UNSIGNED_SHORT ? 2 : 4;
+        for (let k = 0; k < runs; k++) {
+          gl.drawElements(gl.TRIANGLES, RUN_QUADS[k] * 6, mesh.type,
+            RUN_START[k] * 6 * size);
+        }
+      }
     }
     gl.depthMask(true);
     gl.disable(gl.BLEND);
+    gl.enable(gl.CULL_FACE);
     gl.bindVertexArray(null);
-    return { visible: visible.length, total: this.chunks.size };
+    const info = { visible: visible.length, total: this.chunks.size };
+    this._lastDraw = {
+      x: camera.x, y: camera.y, z: camera.z, yaw: camera.yaw, pitch: camera.pitch,
+      fov, far, fog: fogOn, max: maxChunks,
+      fc0: fogColor[0], fc1: fogColor[1], fc2: fogColor[2],
+      w: width, h: height, res: this.resScale,
+      vis: this._visVersion, atlas: this._atlasVersion,
+    };
+    this._lastInfo = info;
+    return info;
   }
 
   // proyección de un punto del mundo a pantalla (para marcadores)

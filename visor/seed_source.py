@@ -19,6 +19,16 @@ Y_MIN = -64
 Y_MAX = 319
 SECTIONS = (Y_MAX - Y_MIN + 1) // 16  # 24
 
+_Y_CACHE = None
+
+
+def _y_range(np):
+    """Fila de coordenadas Y reutilizada entre chunks."""
+    global _Y_CACHE
+    if _Y_CACHE is None:
+        _Y_CACHE = np.arange(Y_MIN, Y_MAX + 1)[None, :, None]
+    return _Y_CACHE
+
 # ------------------------------------------------------------------ materiales
 NAMES: List[str] = [
     "minecraft:air", "minecraft:bedrock", "minecraft:deepslate", "minecraft:stone",
@@ -142,6 +152,15 @@ class SeedSource:
                   vol) -> None:
         np = self.np
         s = self.seed
+        # decisiones de árbol/vegetación en bloque (mismo hash, vectorizado)
+        xs = np.arange(2, 14) + cx * 16
+        zs = np.arange(2, 14) + cz * 16
+        TX, TZ = np.meshgrid(xs, zs, indexing="ij")
+        treeRoll = rand01_np(s, TX, 7, TZ, 200)
+        xs16 = np.arange(16) + cx * 16
+        zs16 = np.arange(16) + cz * 16
+        VX, VZ = np.meshgrid(xs16, zs16, indexing="ij")
+        vegRoll = rand01_np(s, VX, 11, VZ, 210)
         for lx in range(2, 14):
             for lz in range(2, 14):
                 h = int(heights[lx, lz])
@@ -150,7 +169,7 @@ class SeedSource:
                     continue
                 chance = TREE_CHANCE.get(biome)
                 wx, wz = cx * 16 + lx, cz * 16 + lz
-                if not chance or rand01(s, wx, 7, wz, 200) > 1.0 / chance:
+                if not chance or treeRoll[lx - 2, lz - 2] > 1.0 / chance:
                     continue
                 if biome == B["desert"]:
                     trunk = 2 + int(rand01(s, wx, 8, wz, 201) * 3)
@@ -194,7 +213,7 @@ class SeedSource:
                                                B["snowy_mountains"]):
                     continue
                 wx, wz = cx * 16 + lx, cz * 16 + lz
-                r = rand01(s, wx, 11, wz, 210)
+                r = vegRoll[lx, lz]
                 y = h + 1
                 if not (Y_MIN <= y <= Y_MAX) or vol[lx, y - Y_MIN, lz] != AIR:
                     continue
@@ -225,7 +244,7 @@ class SeedSource:
         s = self.seed
         heights, biomes = self._columns(cx, cz)
         vol = np.zeros((16, Y_MAX - Y_MIN + 1, 16), dtype=np.int16)
-        Y = np.arange(Y_MIN, Y_MAX + 1)[None, :, None]
+        Y = _y_range(np)
         H = heights[:, None, :]
 
         below = Y <= H
@@ -239,25 +258,37 @@ class SeedSource:
         vol = np.where((Y < H) & (Y >= H - 3) & (vol != BEDROCK), fill_ids, vol)
         vol = np.where((Y > H) & (Y <= SEA_LEVEL), WATER, vol)
 
-        # cuevas
         X = (np.arange(16, dtype=np.float64) + cx * 16)[:, None, None]
         Z = (np.arange(16, dtype=np.float64) + cz * 16)[:, None, None]
-        Yf = Y.astype(np.float64)
-        n1 = fbm3_np(s, X * 0.035, Yf * 0.045, Z * 0.035, 70, 2)
-        n2 = fbm3_np(s, X * 0.06, Yf * 0.07, Z * 0.06, 80, 1)
-        cave = (np.abs(n1) < 0.055) | (np.abs(n2) < 0.028)
-        carve = (cave & (Y > -55) & (Y < H - 2) &
-                 ((Y > SEA_LEVEL) | (H > SEA_LEVEL + 1)) &
-                 ((vol == STONE) | (vol == DEEPSLATE)))
-        vol[carve] = AIR
+        maxH = int(heights.max())
 
-        # minerales
-        r = rand01_np(s, X, Y, Z, 300)
-        stone = vol == STONE
-        vol[stone & (r >= 0.0018) & (r < 0.0034) & (Y < H - 4)] = COAL
-        vol[stone & (r >= 0.0008) & (r < 0.0018) & (Y < 40)] = IRON
-        vol[stone & (r >= 0.0003) & (r < 0.0008) & (Y < 16)] = GOLD
-        vol[stone & (r < 0.0003) & (Y < 0)] = DIAMOND
+        # cuevas: solo en el rango de Y donde pueden tallarse (Y < H-2, Y > -55)
+        y0 = max(Y_MIN, -55)
+        y1 = min(Y_MAX, maxH - 2)
+        if y1 > y0:
+            ys = slice(y0 - Y_MIN, y1 - Y_MIN + 1)
+            Ys = Y[:, ys, :]
+            Yf = Ys.astype(np.float64)
+            n1 = fbm3_np(s, X * 0.035, Yf * 0.045, Z * 0.035, 70, 2)
+            n2 = fbm3_np(s, X * 0.06, Yf * 0.07, Z * 0.06, 80, 1)
+            cave = (np.abs(n1) < 0.055) | (np.abs(n2) < 0.028)
+            sub = vol[:, ys, :]  # vista: las escrituras afectan a vol
+            carve = (cave & (Ys > -55) & (Ys < H - 2) &
+                     ((Ys > SEA_LEVEL) | (H > SEA_LEVEL + 1)) &
+                     ((sub == STONE) | (sub == DEEPSLATE)))
+            sub[carve] = AIR
+
+        # minerales: por encima de la superficie no hay piedra, así que basta
+        # con llegar hasta max(H) (el resto de los rangos ya no aplica)
+        ore_top = maxH - Y_MIN + 1
+        Ys = Y[:, :ore_top, :]
+        r = rand01_np(s, X, Ys, Z, 300)
+        sub = vol[:, :ore_top, :]
+        stone = sub == STONE
+        sub[stone & (r >= 0.0018) & (r < 0.0034) & (Ys < H - 4)] = COAL
+        sub[stone & (r >= 0.0008) & (r < 0.0018) & (Ys < 40)] = IRON
+        sub[stone & (r >= 0.0003) & (r < 0.0008) & (Ys < 16)] = GOLD
+        sub[stone & (r < 0.0003) & (Ys < 0)] = DIAMOND
 
         self._features(cx, cz, heights, biomes, vol)
 
@@ -265,12 +296,19 @@ class SeedSource:
         for sec in range(SECTIONS):
             block = vol[:, sec * 16:(sec + 1) * 16, :]
             flat = block.transpose(0, 2, 1).reshape(4096)  # orden x,z,y (Bedrock)
-            uniq, inverse = np.unique(flat, return_inverse=True)
-            if len(uniq) == 1 and uniq[0] == AIR:
-                continue
-            bits = 0 if len(uniq) == 1 else max(1, (len(uniq) - 1).bit_length())
-            bits = min(bits, 16)
-            words = _pack(inverse.astype(np.uint32), bits)
+            lo = int(flat.min())
+            hi = int(flat.max())
+            if lo == hi:
+                if lo == AIR:
+                    continue
+                uniq = np.array([lo], dtype=flat.dtype)
+                inverse = None
+                bits = 0
+            else:
+                uniq, inverse = np.unique(flat, return_inverse=True)
+                bits = min(max(1, (len(uniq) - 1).bit_length()), 16)
+            words = _pack(inverse.astype(np.uint32), bits) if inverse is not None \
+                else np.zeros(0, dtype=np.uint32)
             encoded = ""
             if len(words):
                 encoded = base64.b64encode(

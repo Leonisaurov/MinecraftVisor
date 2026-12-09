@@ -16,15 +16,23 @@ html, body {
   margin: 0;
   height: 100%;
   overflow: hidden;
+  overscroll-behavior: none;
   background: var(--bg);
   color: var(--text);
   font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
 
-canvas#gl { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+canvas#gl { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; touch-action: none; user-select: none; cursor: crosshair; }
 canvas#overlay { position: fixed; inset: 0; width: 100vw; height: 100vh; pointer-events: none; }
 
+#vignette {
+  position: fixed; inset: 0; pointer-events: none; z-index: 4;
+  background: radial-gradient(ellipse at center, transparent 58%, rgba(0, 0, 0, .3) 100%);
+}
+
 .hidden { display: none !important; }
+/* durante la captura del ratón no debe verse ningún cursor */
+body.locked, body.locked * { cursor: none !important; }
 
 button, input, select {
   font: inherit;
@@ -139,10 +147,9 @@ input:focus, select:focus { border-color: var(--accent-2); }
 #hud { position: fixed; inset: 0; pointer-events: none; z-index: 5; }
 #hud .panel {
   position: absolute;
-  background: var(--panel);
+  background: rgba(16, 22, 30, 0.92);
   border: 1px solid var(--line);
   border-radius: 10px;
-  backdrop-filter: blur(10px);
   pointer-events: auto;
 }
 #hud-left { left: 12px; top: 12px; padding: 9px 12px; font-size: 12.5px; min-width: 190px; }
@@ -167,11 +174,22 @@ input:focus, select:focus { border-color: var(--accent-2); }
 
 #crosshair {
   position: absolute; left: 50%; top: 50%;
+  width: 18px; height: 18px;
   transform: translate(-50%, -50%);
-  color: rgba(255, 255, 255, .8);
-  font-size: 22px; font-weight: 300;
-  text-shadow: 0 0 3px rgba(0, 0, 0, .8);
   pointer-events: none;
+  opacity: .9;
+}
+#crosshair::before {
+  content: ''; position: absolute; inset: 0;
+  border: 1.5px solid rgba(255, 255, 255, .35);
+  border-radius: 50%;
+}
+#crosshair::after {
+  content: ''; position: absolute; left: 50%; top: 50%;
+  width: 3px; height: 3px; margin: -1.5px 0 0 -1.5px;
+  background: rgba(255, 255, 255, .95);
+  border-radius: 50%;
+  box-shadow: 0 0 4px rgba(0, 0, 0, .9);
 }
 
 /* controles táctiles */
@@ -187,10 +205,9 @@ input:focus, select:focus { border-color: var(--accent-2); }
 .touch-vertical { display: grid; gap: 6px; align-content: end; }
 #touch-controls button {
   width: 52px; height: 46px; font-size: 17px;
-  background: rgba(10, 15, 20, .6);
+  background: rgba(10, 15, 20, 0.82);
   border: 1px solid var(--line);
   border-radius: 10px;
-  backdrop-filter: blur(6px);
 }
 #touch-controls button:active { background: rgba(88, 179, 104, .35); }
 
@@ -218,6 +235,17 @@ input:focus, select:focus { border-color: var(--accent-2); }
   z-index: 30;
   font-size: 13px;
 }
+
+/* indicación discreta mientras el ratón no está capturado */
+#lock-hint {
+  position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%);
+  padding: 7px 14px; border-radius: 999px;
+  background: rgba(12, 16, 12, .55); border: 1px solid var(--line);
+  color: var(--muted); font-size: 12px;
+  pointer-events: none; z-index: 15;
+  animation: hint-fade 6s ease forwards;
+}
+@keyframes hint-fade { 0%, 70% { opacity: 1; } 100% { opacity: .55; } }
 
 @media (max-width: 640px) {
   #hud-left { font-size: 11px; min-width: 150px; }

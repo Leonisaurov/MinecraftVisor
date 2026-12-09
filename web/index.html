@@ -5,11 +5,18 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
 <title>MinecraftVisor · mundos Bedrock</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2358b368'/%3E%3Cpath d='M6 21l10-6 10 6v5H6z' fill='%237a5230'/%3E%3Cpath d='M6 21l10-6 10 6-10 5z' fill='%232f6b3a'/%3E%3C/svg%3E">
+<link rel="preload" href="assets/atlas.png" as="image">
+<link rel="preload" href="assets/block-tiles.json" as="fetch" crossorigin>
+<link rel="modulepreload" href="app.js">
+<link rel="modulepreload" href="camera.js">
+<link rel="modulepreload" href="renderer.js">
+<link rel="modulepreload" href="textures.js">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <canvas id="gl"></canvas>
 <canvas id="overlay"></canvas>
+<div id="vignette"></div>
 
 <div id="hud" class="hidden">
   <div id="hud-left" class="panel">
@@ -23,7 +30,7 @@
     <button id="btn-settings" title="Ajustes">⚙</button>
     <button id="btn-close" title="Cerrar mundo">✕</button>
   </div>
-  <div id="crosshair">+</div>
+  <div id="crosshair"></div>
   <div id="goto-panel" class="panel floating hidden">
     <input id="goto-x" placeholder="X" inputmode="numeric">
     <input id="goto-y" placeholder="Y" inputmode="numeric">
@@ -32,13 +39,16 @@
   </div>
   <div id="settings-panel" class="panel floating hidden">
     <label>Distancia <input id="render-distance" type="range" min="2" max="12" value="6"><span id="render-distance-val">6</span></label>
-    <label>Velocidad <input id="move-speed" type="range" min="2" max="30" value="12"><span id="move-speed-val">12</span></label>
-    <label>Sensibilidad <input id="mouse-sens" type="range" min="5" max="30" value="10"><span id="mouse-sens-val">1.0</span></label>
+    <label>Velocidad <input id="move-speed" type="range" min="1" max="20" value="2"><span id="move-speed-val">2</span></label>
+    <label>Correr ×<input id="sprint-mult" type="range" min="1" max="5" step="0.5" value="3"><span id="sprint-mult-val">3</span></label>
+    <label>Sensibilidad <input id="mouse-sens" type="range" min="1" max="20" value="10"><span id="mouse-sens-val">1.0</span></label>
+    <label class="check"><input id="move-smooth" type="checkbox" checked> Movimiento suave</label>
     <label class="check"><input id="invert-y" type="checkbox"> Invertir Y</label>
     <label class="check"><input id="show-entities" type="checkbox" checked> Entidades</label>
     <label class="check"><input id="show-fog" type="checkbox" checked> Niebla</label>
     <button id="btn-snap">📷 Capturar vista</button>
-    <div class="hint">WASD mover · Ctrl correr · Espacio/Shift subir/bajar · flechas girar · R volver al spawn · rueda = velocidad · clic = capturar ratón</div>
+    <button id="btn-reset-settings">↺ Restaurar valores</button>
+    <div class="hint">WASD mover · Shift correr · Espacio/E subir · Q bajar · Z zoom · flechas girar · R spawn · rueda velocidad · Ctrl+rueda distancia · F niebla · H HUD · clic = capturar ratón · Esc = soltarlo</div>
   </div>
   <div id="touch-controls" class="hidden">
     <div class="touch-move">
@@ -47,7 +57,7 @@
     </div>
     <div class="touch-vertical">
       <button data-key=" ">⤒</button>
-      <button data-key="shift">⤓</button>
+      <button data-key="q">⤓</button>
     </div>
   </div>
 </div>
@@ -88,6 +98,7 @@
 </div>
 
 <div id="loading" class="hidden"><div class="spinner"></div><span id="loading-text">Cargando…</span></div>
+<div id="lock-hint" class="hidden">Haz clic para controlar la cámara · ESC para liberar el cursor</div>
 <div id="toast" class="hidden"></div>
 
 <script type="module" src="app.js"></script>

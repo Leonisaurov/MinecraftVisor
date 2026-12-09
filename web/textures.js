@@ -19,15 +19,26 @@ const WOODS = ['oak', 'spruce', 'birch', 'jungle', 'acacia', 'dark_oak',
 
 let ATLAS = null;
 let BLOCKS = null;
+let SHAPES = null;
 let TILE_CACHE = new Map();
 
 export async function loadTextureAssets(base = 'assets/') {
-  const data = await fetch(base + 'block-tiles.json').then((r) => r.json());
+  const [data, shapeData] = await Promise.all([
+    fetch(base + 'block-tiles.json').then((r) => r.json()),
+    fetch(base + 'block-shapes.json').then((r) => r.json()).catch(() => null),
+  ]);
   ATLAS = { cols: data.cols, tile: data.tile, pad: data.pad || 0,
     pitch: data.pitch || data.tile, width: data.width, height: data.height };
   BLOCKS = data.blocks;
+  SHAPES = (shapeData && shapeData.shapes) || {};
   TILE_CACHE = new Map();
-  return { tiles: Object.keys(BLOCKS).length, cols: ATLAS.cols };
+  return { tiles: Object.keys(BLOCKS).length, shapes: Object.keys(SHAPES).length,
+    cols: ATLAS.cols };
+}
+
+// Cajas exactas (en 1/16 de bloque) de una forma de Bedrock, si se conoce.
+export function voxelShape(name) {
+  return SHAPES ? SHAPES[name] || null : null;
 }
 
 export function atlasMeta() {
@@ -65,6 +76,28 @@ function legacyCandidates(key) {
   if (key.endsWith('_leaves')) out.push('leaves');
   if (key.endsWith('_sapling')) out.push('sapling');
   if (key.endsWith('_door')) out.push('wooden_door');
+  // familias que en blocks.json comparten una textura genérica
+  if (key.endsWith('_trapdoor')) out.push('trapdoor');
+  if (key.endsWith('_fence_gate')) out.push('fence_gate');
+  if (key.endsWith('_fence')) out.push('fence');
+  if (key.endsWith('_wall')) out.push(key.slice(0, -5));
+  if (key.endsWith('_button')) out.push('wooden_button');
+  if (key.endsWith('_pressure_plate')) out.push('wooden_pressure_plate');
+  if (key.endsWith('_bed')) out.push('bed');
+  if (key.endsWith('_wall_torch')) out.push(key.slice(0, -'_wall_torch'.length) + '_torch');
+  if (key.endsWith('_torch')) out.push('torch');
+  if (key.endsWith('_wall_sign')) out.push('wall_sign');
+  else if (key.endsWith('_sign')) out.push('standing_sign');
+  if (key.endsWith('_wall_banner')) out.push('wall_banner');
+  else if (key.endsWith('_banner')) out.push('standing_banner');
+  if (key === 'lily_pad') out.push('waterlily');
+  if (key === 'sugar_cane') out.push('reeds');
+  if (key === 'dirt_path') out.push('grass_path');
+  if (key === 'beetroots') out.push('beetroot');
+  if (key === 'dead_bush') out.push('deadbush');
+  if (key === 'small_dripleaf') out.push('small_dripleaf_block');
+  if (key === 'repeater') out.push('unpowered_repeater');
+  if (key === 'comparator') out.push('unpowered_comparator');
   if (key.includes('deepslate')) out.push('stone');
   if (key === 'granite' || key === 'diorite' || key === 'andesite') out.push('stone');
   return out;
@@ -118,13 +151,12 @@ function materialColor(key) {
 
 // Bloques que se dibujan como cubo aunque su textura tenga transparencia:
 // convertirlos en cruz se vería peor que un cubo.
-const STRUCTURAL = /(^|_)(door|trapdoor|fence|fence_gate|wall|pane|bars|chain|ladder|button|lever|pressure_plate|bed|banner|sign|skull|head|chest|shulker_box|slab|stairs|frame|hopper|cauldron|composter|beacon|conduit|bell|anvil|grindstone|stonecutter|loom|barrel|furnace|smoker|blast_furnace|observer|piston|sticky_piston|dispenser|dropper|repeater|comparator|daylight_detector|campfire|flower_pot|decorated_pot|lectern|jigsaw|structure_block|command_block|barrier|light_block|sea_pickle|turtle_egg|sniffer_egg|frog_spawn|candle|glazed_terracotta|coral_block|sponge|sculk_(?!vein))($|_)/;
+const STRUCTURAL = /(^|_)(door|trapdoor|fence|fence_gate|wall|pane|bars|chain|ladder|button|lever|pressure_plate|bed|banner|sign|skull|head|chest|shulker_box|slab|stairs|frame|hopper|cauldron|composter|beacon|conduit|bell|anvil|grindstone|stonecutter|loom|barrel|furnace|smoker|blast_furnace|observer|piston|sticky_piston|dispenser|dropper|repeater|comparator|daylight_detector|campfire|flower_pot|decorated_pot|lectern|jigsaw|structure_block|command_block|barrier|light_block|sea_pickle|turtle_egg|sniffer_egg|frog_spawn|candle|glazed_terracotta|coral_block|sponge|torch|rail|waterlily|lily_pad|web|lantern|tripwire_hook|pink_petals|leaf_litter|end_rod|lightning_rod|scaffolding|vine|glow_lichen|coral_fan|sculk_(?!vein)|sculk_vein|redstone_wire|dried_ghast|cocoa|coral_wall_fan|big_dripleaf|flower_pot|mangrove_roots|chorus_flower|dirt_with_roots)($|_)/;
 
 function crossCategory(key) {
   if (key === 'brown_mushroom' || key === 'red_mushroom') return true;
-  if (/_coral_fan$/.test(key) || /_coral$/.test(key)) return true;
-  if (key === 'vine' || key === 'glow_lichen') return true;
-  return /(_sapling$|_flower$|^flower_|torch$|^short_grass$|^tall_grass$|^fern$|^dandelion$|^poppy$|_roots$|_bush$|^wheat$|^carrots$|^potatoes$|^beetroots$|seagrass$|^kelp$|^lily_pad$|^sunflower$|^lilac$|^rose_bush$|^peony$|^pitcher_|^dead_bush$|^sweet_berry_bush$|^azalea$|flowering_azalea$|^big_dripleaf$|^small_dripleaf$|^crimson_roots$|^warped_roots$|^nether_sprouts$|^chorus_flower$|^spore_blossom$|^pink_petals$|^torchflower$|^open_eyeblossom$|^closed_eyeblossom$|^allium$|^azure_bluet$|^cornflower$|^oxeye_daisy$|^lily_of_the_valley$|^blue_orchid$|^orange_tulip$|^white_tulip$|^pink_tulip$|^wither_rose$|^brown_mushroom$|^red_mushroom$)/.test(key);
+  if (/_coral$/.test(key)) return true;
+  return /(_sapling$|_flower$|^flower_|^short_grass$|^tall_grass$|^fern$|^dandelion$|^poppy$|_roots$|_bush$|^wheat$|^carrots$|^potatoes$|^beetroots$|seagrass$|^kelp$|^sunflower$|^lilac$|^rose_bush$|^peony$|^pitcher_|^dead_bush$|^sweet_berry_bush$|^small_dripleaf$|^crimson_roots$|^warped_roots$|^nether_sprouts$|^chorus_flower$|^spore_blossom$|^torchflower$|^open_eyeblossom$|^closed_eyeblossom$|^allium$|^azure_bluet$|^cornflower$|^oxeye_daisy$|^lily_of_the_valley$|^blue_orchid$|^orange_tulip$|^white_tulip$|^pink_tulip$|^wither_rose$|^brown_mushroom$|^red_mushroom$)/.test(key);
 }
 
 const TINTS = {
@@ -137,7 +169,7 @@ const TINTS = {
 const PLANT = /short_grass|tall_grass|^fern|vine|glow_lichen|lily_pad|sugar_cane|^reeds|bamboo|wheat|carrots|potatoes|beetroots|sapling|azalea|mangrove_roots|^bush$|moss|pink_petals|torchflower|pitcher|big_dripleaf|small_dripleaf|cave_vines|hanging_roots|spore_blossom|nether_sprouts|crimson_roots|warped_roots|weeping_vines|twisting_vines|seagrass|kelp|sunflower|lilac|rose_bush|peony/;
 
 function groupOf(key) {
-  if (/water/.test(key)) return 'water';
+  if (/water|bubble_column/.test(key)) return 'water';
   if (/lava/.test(key)) return 'lava';
   if (/leaves/.test(key)) return 'leaves';
   if (/glass/.test(key)) return 'glass';
@@ -148,7 +180,9 @@ function groupOf(key) {
 
 export function isAir(name) {
   const key = name.replace(/^minecraft:/, '');
-  return key === 'air' || key === 'cave_air' || key === 'void_air';
+  // bloques invisibles en el juego: no deben tapar ni dibujarse
+  return key === 'air' || key === 'cave_air' || key === 'void_air' ||
+    key === 'barrier' || key === 'structure_void' || key.startsWith('light_block');
 }
 
 const DEFAULTS = {
@@ -182,8 +216,16 @@ export function appearance(name) {
     (group === 'solid' && alpha < 0.5 && !STRUCTURAL.test(key)));
   const liquid = /water|lava/.test(key) && !/waterlily|lily/.test(key);
   const opaque = !air && !cross && group === 'solid';
-  const tiles = air ? [-1, -1, -1]
+  let tiles = air ? [-1, -1, -1]
     : entry ? [entry[0], entry[1], entry[2]] : defaultTiles(group, key);
+  if (!air) {
+    // una cara sin resolver hereda la única textura válida del bloque y, si
+    // no hay ninguna, el tile de reserva de su categoría (antes caía a tile 0)
+    if (tiles[1] < 0) tiles[1] = tiles[0] >= 0 ? tiles[0] : tiles[2];
+    if (tiles[0] < 0) tiles[0] = tiles[1];
+    if (tiles[2] < 0) tiles[2] = tiles[1];
+    if (tiles[1] < 0) tiles = defaultTiles(group, key);
+  }
   const base = materialColor(key);
   const faceTints = [[1, 1, 1], [1, 1, 1], [1, 1, 1]];
   const tint = (color) => {
@@ -200,7 +242,7 @@ export function appearance(name) {
   }
   const [top, side, bottom] = faceTints;
   info = {
-    name, key, air, cross, liquid, group, opaque,
+    name, key, air, cross, liquid, group, opaque, alpha,
     tiles,
     tints: [top, side, bottom],
     fallback: base,

@@ -19,6 +19,7 @@ import posixpath
 import sys
 import threading
 import traceback
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -28,6 +29,13 @@ from .world_source import WorldSource
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB = os.path.join(ROOT, "web")
 CHUNK_COORD_LIMIT = 1 << 21
+
+# Caché de respuestas ya serializadas: al volver a una zona no se relee el
+# LevelDB ni se reparsea el NBT. Se vacía al abrir/cerrar mundo.
+CHUNK_CACHE_MAX = 320
+CHUNK_CACHE: "OrderedDict[tuple, bytes]" = OrderedDict()
+ENTITY_CACHE: dict = {}
+CACHE_LOCK = threading.Lock()
 
 SOURCE_LOCK = threading.Lock()
 SOURCE = None  # type: WorldSource | SeedSource | None
@@ -59,12 +67,27 @@ def open_source(path: str | None = None, seed: str | None = None):
     with SOURCE_LOCK:
         old = SOURCE
         SOURCE = new
+    clear_caches()
     if old is not None:
         try:
             old.close()
         except Exception:  # noqa: BLE001
             pass
     return new
+
+
+def clear_caches() -> None:
+    with CACHE_LOCK:
+        CHUNK_CACHE.clear()
+        ENTITY_CACHE.clear()
+
+
+def cache_chunk(key: tuple, payload: bytes) -> None:
+    with CACHE_LOCK:
+        CHUNK_CACHE[key] = payload
+        CHUNK_CACHE.move_to_end(key)
+        while len(CHUNK_CACHE) > CHUNK_CACHE_MAX:
+            CHUNK_CACHE.popitem(last=False)
 
 
 def get_source():
@@ -105,14 +128,20 @@ def browse(path: str) -> dict:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "MinecraftVisor/1.0"
+    protocol_version = "HTTP/1.1"  # keep-alive: reutiliza conexiones entre chunks
+    timeout = 60
+    disable_nagle_algorithm = True
 
     # ------------------------------------------------------------- helpers
     def _send(self, status: int, body: bytes, content_type: str,
-              extra: dict | None = None, gzip_ok: bool = False) -> None:
+              extra: dict | None = None, gzip_ok: bool = False,
+              gzip_level: int = 6) -> None:
         headers = {"Content-Type": content_type, "Cache-Control": "no-store"}
+        if gzip_ok:
+            headers["Vary"] = "Accept-Encoding"
         if gzip_ok and len(body) > 512 and "gzip" in self.headers.get(
                 "Accept-Encoding", ""):
-            body = gzip.compress(body, compresslevel=6)
+            body = gzip.compress(body, compresslevel=gzip_level)
             headers["Content-Encoding"] = "gzip"
         headers["Content-Length"] = str(len(body))
         if extra:
@@ -121,6 +150,8 @@ class Handler(BaseHTTPRequestHandler):
         for key, value in headers.items():
             self.send_header(key, value)
         self.end_headers()
+        if getattr(self, "_head", False):
+            return  # HEAD: cabeceras completas, sin cuerpo
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
@@ -128,7 +159,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json(self, data, status: int = 200) -> None:
         self._send(status, json_bytes(data), "application/json; charset=utf-8",
-                   gzip_ok=True)
+                   gzip_ok=True, gzip_level=1)
 
     def _error(self, status: int, message: str) -> None:
         self._json({"error": message}, status=status)
@@ -138,6 +169,14 @@ class Handler(BaseHTTPRequestHandler):
             super().log_message(fmt, *args)
 
     # ------------------------------------------------------------- routing
+    def do_HEAD(self) -> None:  # noqa: N802
+        # misma ruta que GET pero _send omite el cuerpo
+        self._head = True
+        try:
+            self.do_GET()
+        finally:
+            self._head = False
+
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
@@ -161,7 +200,14 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 dim = query.get("dim", [None])[0]
                 dim = int(dim) if dim not in (None, "") else None
-                self._json({"entities": source.entities(dim)})
+                ck = (id(source), dim)
+                with CACHE_LOCK:
+                    cached = ENTITY_CACHE.get(ck)
+                if cached is None:
+                    cached = source.entities(dim)
+                    with CACHE_LOCK:
+                        ENTITY_CACHE[ck] = cached
+                self._json({"entities": cached})
                 return
             if path == "/api/browse":
                 target = query.get("path", ["~"])[0]
@@ -190,8 +236,23 @@ class Handler(BaseHTTPRequestHandler):
                 ".svg": "image/svg+xml",
                 ".ico": "image/x-icon",
             }.get(os.path.splitext(full)[1].lower(), "application/octet-stream")
+            # ETag por mtime+tamaño: el navegador revalida barato y solo
+            # vuelve a bajar el archivo si de verdad cambió
+            stat = os.stat(full)
+            etag = '"%x-%x"' % (stat.st_mtime_ns, stat.st_size)
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                return
             with open(full, "rb") as fh:
-                self._send(200, fh.read(), ctype)
+                body = fh.read()
+            compressible = ctype.startswith(
+                ("text/", "application/json", "image/svg"))
+            self._send(200, body, ctype,
+                       extra={"ETag": etag, "Cache-Control": "no-cache"},
+                       gzip_ok=compressible)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
             self._error(500, str(exc))
@@ -222,6 +283,7 @@ class Handler(BaseHTTPRequestHandler):
                 with SOURCE_LOCK:
                     global SOURCE
                     old, SOURCE = SOURCE, None
+                clear_caches()
                 if old is not None:
                     old.close()
                 self._json({"closed": True})
@@ -252,6 +314,15 @@ class Handler(BaseHTTPRequestHandler):
         if dim not in (0, 1, 2):
             self._error(400, "dimensión no soportada")
             return
+        ck = (id(source), dim, cx, cz)
+        with CACHE_LOCK:
+            cached = CHUNK_CACHE.get(ck)
+            if cached is not None:
+                CHUNK_CACHE.move_to_end(ck)
+        if cached is not None:
+            self._send(200, cached, "application/json; charset=utf-8",
+                       gzip_ok=True, gzip_level=1)
+            return
         try:
             data = source.chunk(cx, cz, dim)
         except Exception as exc:  # noqa: BLE001
@@ -259,10 +330,11 @@ class Handler(BaseHTTPRequestHandler):
             self._error(500, f"error leyendo el chunk: {exc}")
             return
         if data is None:
-            self._json({"x": cx, "z": cz, "dim": dim, "sections": [],
-                        "empty": True})
-            return
-        self._json(data)
+            data = {"x": cx, "z": cz, "dim": dim, "sections": [], "empty": True}
+        payload = json_bytes(data)
+        cache_chunk(ck, payload)
+        self._send(200, payload, "application/json; charset=utf-8",
+                   gzip_ok=True, gzip_level=1)
 
 
 def main(argv: list[str] | None = None) -> int:
