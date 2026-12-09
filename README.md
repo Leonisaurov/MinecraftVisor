@@ -146,18 +146,21 @@ web/              cliente WebGL (sin dependencias)
   renderer.js     renderer WebGL2
   mesher.js       worker: descarga chunks, los decodifica y genera mallas
   textures.js     atlas oficial y clasificación de bloques
-  assets/         atlas.png, block-tiles.json, block-shapes.json, blocks.json,
-                  terrain_texture.json
+  assets/         atlas.png, block-tiles.json, block-shapes.json,
+                  block-geometry.json, blocks.json, terrain_texture.json
 tools/
   build_atlas.py          reconstruye el atlas desde el resource pack vanilla
   build_block_tiles.py    resuelve blocks.json → terrain_texture.json → atlas
   extract_block_shapes.py extrae las cajas exactas de shapes.brarchive
+  extract_block_geometry.py extrae las geometrías JSON de models/blocks.brarchive
 tests/            pruebas y arneses de navegador
 ```
 
 El cliente carga `block-tiles.json` (tile de cada cara de cada bloque contra el
-atlas oficial) y `block-shapes.json` (cajas AABB exactas de las formas de bloque
-que publica el propio juego).
+atlas oficial), `block-shapes.json` (cajas AABB exactas de las formas de bloque
+que publica el propio juego) y `block-geometry.json` (las pocas geometrías de
+bloque que el juego publica como JSON: cruz, carámbano, cama de paja y setas de
+estante).
 
 ## Pruebas
 
@@ -242,3 +245,19 @@ cae a sus modelos procedurales para las formas que el archivo no cubre (puertas,
 escaleras, paneles, antorchas…). Los modelos visuales completos de Bedrock no
 están en el resource pack: viven en el binario del juego, por eso el resto se
 aproxima por nombre y estados.
+
+## Geometrías oficiales de bloque
+
+El juego también trae unas pocas geometrías completas como JSON (huesos, cubos,
+UV por cara) en `models/blocks.brarchive`. Se extraen igual:
+
+```sh
+su -c "unzip -p ${DIR}split_install_pack.apk \
+  assets/assets/resource_packs/vanilla/__brarchive/models/blocks.brarchive" \
+  > models_blocks.brarchive
+python3 tools/extract_block_geometry.py --models models_blocks.brarchive \
+  --out web/assets/block-geometry.json
+```
+
+El visor las renderiza con la familia `geo` del mesher (UV explícita por cara,
+tamaños negativos para espejar y rotación alrededor del pivote).

@@ -16,6 +16,8 @@ const blockTilesRaw = fs.readFileSync(path.join(root, 'web/assets/block-tiles.js
 const blockTiles = JSON.parse(blockTilesRaw);
 const blockShapes = JSON.parse(
   fs.readFileSync(path.join(root, 'web/assets/block-shapes.json'), 'utf8'));
+const blockGeometry = JSON.parse(
+  fs.readFileSync(path.join(root, 'web/assets/block-geometry.json'), 'utf8'));
 
 // worker mínimo: postMessage entrega al test y fetch sirve los assets/chunk
 globalThis.self = globalThis;
@@ -33,6 +35,7 @@ globalThis.fetch = async (url) => {
   const u = String(url);
   if (u === 'assets/block-tiles.json') return { ok: true, json: async () => blockTiles };
   if (u === 'assets/block-shapes.json') return { ok: true, json: async () => blockShapes };
+  if (u === 'assets/block-geometry.json') return { ok: true, json: async () => blockGeometry };
   if (u.startsWith('/api/chunk')) return { ok: true, json: async () => chunkPayload };
   throw new Error('fetch inesperado: ' + u);
 };
@@ -136,6 +139,9 @@ const palette3 = [
   B('bed', { head_piece_bit: 0, direction: 0 }),
   B('chest', { direction: 2 }),
   B('end_rod', { facing_direction: 2 }),
+  B('shelf_mushroom'),
+  B('straw_bed', { head_piece_bit: 0 }),
+  B('straw_bed', { head_piece_bit: 1 }),
 ];
 
 const placements3 = [
@@ -160,6 +166,8 @@ const placements3 = [
   [10, 0, 4, 17], [10, 0, 5, 18], // cama: cabecera y pies
   [3, 0, 3, 19], // cofre
   [13, 0, 3, 20], // end rod tumbado
+  [0, 0, 5, 21], // seta de estante
+  [2, 0, 5, 22], [4, 0, 5, 23], // cama de paja: pies y cabecera
 ];
 
 function section(cy, pal, place) {
@@ -531,6 +539,30 @@ ok(endRod.length > 0 &&
   within(extent(endRod, 'x')[1] - extent(endRod, 'x')[0], 4 / 16, 4 / 16) &&
   within(extent(endRod, 'z')[1] - extent(endRod, 'z')[0], 1, 1),
   'end rod: no está tumbado hacia el norte');
+
+// geometría oficial del resource pack: UV explícita por cara
+const shelfGeo = cellQuads('shelf_mushroom', 0, Y3, 5);
+ok(shelfGeo.length > 0, 'seta de estante: no emite nada');
+ok(extent(shelfGeo, 'y')[0] >= Y3 + 8 / 16 - EPS &&
+  extent(shelfGeo, 'y')[1] <= Y3 + 11 / 16 + EPS,
+  'seta de estante: altura fuera de su caja');
+const northQuad = shelfGeo.find((q) => {
+  const us = new Set(vals(q, 'u'));
+  const vs = new Set(vals(q, 'v'));
+  return us.size === 2 && [...us].every((u) => u === 5 || u === 9) &&
+    [...vs].every((v) => v === 2 || v === 3);
+});
+ok(!!northQuad,
+  'seta de estante: la UV de una cara no coincide con el rectángulo del JSON');
+
+const strawFoot = cellQuads('straw_bed', 2, Y3, 5);
+ok(strawFoot.length > 0, 'cama de paja (pies): no emite nada');
+const strawPillowTop = cellQuads('straw_bed', 4, Y3, 5).filter((q) =>
+  vals(q, 'y').every((y) => within(y, Y3 + 5 / 16, Y3 + 5 / 16)));
+ok(strawPillowTop.length > 0 && strawPillowTop.some((q) => {
+  const us = new Set(vals(q, 'u'));
+  return us.has(2) && us.has(6);
+}), 'cama de paja (cabecera): falta la almohada con su UV');
 
 // ---------------------------------------------------------------- resultado
 if (fails.length) {

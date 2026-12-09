@@ -214,6 +214,18 @@ def main() -> int:
             if tile is None and name:
                 missing.append((key, face, name))
             tiles.append(-1 if tile is None else tile)
+        # Bloques sin "textures" en blocks.json: se busca la textura por el
+        # nombre del bloque en terrain_texture.json (straw_bed, shelf_mushroom…).
+        if tiles[1] < 0 and face_name(defn, 'side') is None:
+            tile = resolver.name_tile(key)
+            if tile is None:
+                for tname in sorted(resolver.terrain):
+                    if tname.startswith(key + '_') and not tname.endswith('_particle'):
+                        tile = resolver.name_tile(tname)
+                        if tile is not None:
+                            break
+            if tile is not None:
+                tiles = [tile, tile, tile]
         # la cara lateral manda para decidir si es un bloque cruzado
         if tiles[1] < 0:
             tiles[1] = tiles[0] if tiles[0] >= 0 else tiles[2]

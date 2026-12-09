@@ -1,5 +1,5 @@
 // Worker de meshing: convierte subchunks Bedrock en mallas de vértices.
-import { loadTextureAssets, appearance, voxelShape, variantKey } from './textures.js';
+import { loadTextureAssets, appearance, voxelShape, variantKey, blockGeometry } from './textures.js';
 
 const Y_MIN = -64;
 const Y_MAX = 319;
@@ -121,11 +121,39 @@ function mkShape(kind, extra) {
   return shape;
 }
 
+// Geometría oficial (JSON del resource pack) de un bloque, si existe. El
+// estado elige la variante conocida: cama (cabecera/pies) y seta (grande/
+// pequeña); el carámbano usa siempre la base.
+function geometryForBlock(key, s) {
+  if (key === 'icicle') {
+    const id = 'minecraft:geometry.icicle_base';
+    return blockGeometry(id) ? id : null;
+  }
+  if (key === 'straw_bed') {
+    const head = stateNum(s, 'head_piece_bit') === 1 ||
+      stateNum(s, 'upper_block_bit') === 1;
+    const id = head ? 'minecraft:geometry.straw_bed_head'
+      : 'minecraft:geometry.straw_bed_foot';
+    return blockGeometry(id) ? id : null;
+  }
+  if (key === 'shelf_mushroom') {
+    const large = stateStr(s, 'size') === 'large' || stateNum(s, 'large') === 1;
+    const id = large ? 'minecraft:geometry.shelf_mushroom_large'
+      : 'minecraft:geometry.shelf_mushroom_small';
+    return blockGeometry(id) ? id : null;
+  }
+  return null;
+}
+
 // Formas parciales: null = cubo completo; el resto, un descriptor con los
 // estados que necesita el emisor (dirección, apertura, mitad, conexiones...).
 function shapeOf(name, states) {
   const key = name.replace(/^minecraft:/, '');
   const s = states || {};
+  // Los pocos bloques cuya geometría oficial viene como JSON en el resource
+  // pack (el resto de modelos del juego están compilados en el binario).
+  const geo = geometryForBlock(key, s);
+  if (geo) return mkShape('geo', { id: geo });
   if (key.includes('slab')) {
     const half = stateStr(s, 'minecraft:vertical_half', 'vertical_half');
     if (key.includes('double') || half === 'double') return null; // losa doble = cubo
@@ -894,6 +922,114 @@ function emitBox(ctx, mesh, x, y, z, idx, group, b0, b1, tileOverride) {
 // Un único quad plano (sin grosor), útil para redstone, portales y similares.
 function emitPlane(ctx, mesh, x, y, z, idx, group, f, b0, b1, tileOverride, uvSwap) {
   emitFaceQuad(ctx, mesh, x, y, z, idx, group, f, b0, b1, tileOverride, uvSwap);
+}
+
+// -------------------------------------------------------- geometría oficial
+// Modelo JSON de Bedrock: huesos con cubos en 1/16 (x/z centrados en 0, y
+// desde 0), UV explícita por cara (admite tamaños negativos = espejado) y
+// rotación alrededor de un pivote.
+const GEO_FACES = [
+  { f: 0, name: 'east' }, { f: 1, name: 'west' },
+  { f: 2, name: 'up' }, { f: 3, name: 'down' },
+  { f: 4, name: 'south' }, { f: 5, name: 'north' },
+];
+
+function rotateAround(p, pivot, rot) {
+  if (!rot || (!rot[0] && !rot[1] && !rot[2])) return p;
+  const rad = Math.PI / 180;
+  let x = p[0] - pivot[0], y = p[1] - pivot[1], z = p[2] - pivot[2];
+  // Bedrock gira primero X, luego Y, luego Z (extrínsecas)
+  let a = rot[0] * rad;
+  if (a) { const c = Math.cos(a), s = Math.sin(a); [y, z] = [y * c - z * s, y * s + z * c]; }
+  a = rot[1] * rad;
+  if (a) { const c = Math.cos(a), s = Math.sin(a); [x, z] = [x * c + z * s, -x * s + z * c]; }
+  a = rot[2] * rad;
+  if (a) { const c = Math.cos(a), s = Math.sin(a); [x, y] = [x * c - y * s, x * s + y * c]; }
+  return [x + pivot[0], y + pivot[1], z + pivot[2]];
+}
+
+function emitGeo(ctx, mesh, x, y, z, idx, group, shape) {
+  const geo = blockGeometry(shape.id);
+  if (!geo) return;
+  const desc = geo.description || {};
+  const tw = desc.texture_width || 16;
+  const th = desc.texture_height || 16;
+  for (const bone of geo.bones || []) {
+    for (const cube of bone.cubes || []) {
+      const o = cube.origin || [0, 0, 0];
+      const size = cube.size || [0, 0, 0];
+      const b0 = [(8 + o[0]) / 16, o[1] / 16, (8 + o[2]) / 16];
+      const b1 = [b0[0] + size[0] / 16, b0[1] + size[1] / 16, b0[2] + size[2] / 16];
+      const pivot = cube.pivot
+        ? [(8 + cube.pivot[0]) / 16, cube.pivot[1] / 16, (8 + cube.pivot[2]) / 16]
+        : [0, 0, 0];
+      const uv = cube.uv;
+      for (const gf of GEO_FACES) {
+        const f = gf.f;
+        const face = FACES[f];
+        const axis = face.axis;
+        const sign = face.sign;
+        const ta = TANGENTS[axis][0];
+        const tb = TANGENTS[axis][1];
+        const plane = sign > 0 ? b1[axis] : b0[axis];
+        if (plane === 0 || plane === 1) {
+          const nx = axis === 0 ? sign : 0;
+          const ny = axis === 1 ? sign : 0;
+          const nz = axis === 2 ? sign : 0;
+          const ncode = ctx.at(x + nx, y + ny, z + nz);
+          if (ncode && faceHidden(ctx, ncode, group, f)) continue;
+        }
+        let rect = null;
+        if (uv && !Array.isArray(uv) && uv[gf.name]) {
+          const e = uv[gf.name];
+          rect = [e.uv ? e.uv[0] : 0, e.uv ? e.uv[1] : 0,
+            e.uv_size ? e.uv_size[0] : 0, e.uv_size ? e.uv_size[1] : 0];
+        } else if (!uv || Array.isArray(uv)) {
+          // sin UV por cara: se usa el mapeo proporcional de cajas parciales
+          if (b0[ta] === b1[ta] || b0[tb] === b1[tb]) continue;
+        } else {
+          continue; // la cara no está declarada en el modelo
+        }
+        const kind = face.kind;
+        const tile = ctx.tiles[idx * 3 + kind];
+        const color = ctx.tintPacked[idx * 3 + kind];
+        const flip = axis === 0 ? sign < 0 : axis === 1 ? sign > 0 : sign < 0;
+        const corners = flip ? CORNERS_CW : CORNERS_CCW;
+        for (let c = 0; c < 4; c++) {
+          const o1 = corners[c * 2];
+          const o2 = corners[c * 2 + 1];
+          const p = [0, 0, 0];
+          p[axis] = plane;
+          p[ta] = o1 ? b1[ta] : b0[ta];
+          p[tb] = o2 ? b1[tb] : b0[tb];
+          let u, v;
+          if (rect) {
+            // coordenada normalizada de la esquina dentro de la cara
+            let un = o1, vn = o2;
+            if (axis === 0) { un = o2; vn = 1 - o1; }
+            else if (axis === 2) { un = o1; vn = 1 - o2; }
+            else if (sign < 0) { vn = 1 - o2; }
+            if ((axis === 0 && sign > 0) || (axis === 2 && sign < 0)) un = 1 - un;
+            u = (rect[0] + un * rect[2]) / tw;
+            v = (rect[1] + vn * rect[3]) / th;
+          } else {
+            const a = p[ta], b = p[tb];
+            if (axis === 0) { u = b; v = 1 - a; }
+            else if (axis === 2) { u = a; v = 1 - b; }
+            else { u = a; v = b; if (sign < 0) v = 1 - b; }
+            if ((axis === 0 && sign > 0) || (axis === 2 && sign < 0)) u = 1 - u;
+          }
+          const q = rotateAround(p, pivot, cube.rotation);
+          const ur = Math.max(0, Math.min(15, Math.round(u * 15)));
+          const vr = Math.max(0, Math.min(15, Math.round(v * 15)));
+          mesh.vertexP(Math.round((x + q[0]) * 16),
+            Math.round((y + q[1] + 64) * 16),
+            Math.round((z + q[2]) * 16),
+            tile | (ur << 12) | (vr << 16) | (FACE_SHADE[f * 4 + 3] << 20), color);
+        }
+      }
+    }
+  }
 }
 
 const SLAB_LO = [[0, 0, 0], [1, 0.5, 1]];
@@ -1801,6 +1937,7 @@ function emitShape(ctx, mesh, x, y, z, idx, group, shape) {
       break;
     case 'shulker': emitShulker(ctx, mesh, x, y, z, idx, group); break;
     case 'cross': emitCross(ctx, mesh, x, y, z, idx, shape); break;
+    case 'geo': emitGeo(ctx, mesh, x, y, z, idx, group, shape); break;
     case 'bush': emitBush(ctx, mesh, x, y, z, idx, group); break;
     case 'bamboo': emitBamboo(ctx, mesh, x, y, z, idx, group, shape); break;
     case 'ground': emitGround(ctx, mesh, x, y, z, idx, group, shape); break;

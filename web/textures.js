@@ -20,27 +20,36 @@ const WOODS = ['oak', 'spruce', 'birch', 'jungle', 'acacia', 'dark_oak',
 let ATLAS = null;
 let BLOCKS = null;
 let SHAPES = null;
+let GEOMETRIES = {};
 let VARIANTS = {};
 let TILE_CACHE = new Map();
 
 export async function loadTextureAssets(base = 'assets/') {
-  const [data, shapeData] = await Promise.all([
+  const [data, shapeData, geoData] = await Promise.all([
     fetch(base + 'block-tiles.json').then((r) => r.json()),
     fetch(base + 'block-shapes.json').then((r) => r.json()).catch(() => null),
+    fetch(base + 'block-geometry.json').then((r) => r.json()).catch(() => null),
   ]);
   ATLAS = { cols: data.cols, tile: data.tile, pad: data.pad || 0,
     pitch: data.pitch || data.tile, width: data.width, height: data.height };
   BLOCKS = data.blocks;
   SHAPES = (shapeData && shapeData.shapes) || {};
+  GEOMETRIES = (geoData && geoData.geometries) || {};
   VARIANTS = data.variants || {};
   TILE_CACHE = new Map();
   return { tiles: Object.keys(BLOCKS).length, shapes: Object.keys(SHAPES).length,
+    geometries: Object.keys(GEOMETRIES).length,
     variants: Object.keys(VARIANTS).length, cols: ATLAS.cols };
 }
 
 // Cajas exactas (en 1/16 de bloque) de una forma de Bedrock, si se conoce.
 export function voxelShape(name) {
   return SHAPES ? SHAPES[name] || null : null;
+}
+
+// Geometría oficial de Bedrock (modelo JSON del resource pack), si existe.
+export function blockGeometry(identifier) {
+  return GEOMETRIES[identifier] || null;
 }
 
 export function atlasMeta() {
