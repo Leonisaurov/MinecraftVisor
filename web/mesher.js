@@ -1,5 +1,5 @@
 // Worker de meshing: convierte subchunks Bedrock en mallas de vértices.
-import { loadTextureAssets, appearance, voxelShape } from './textures.js';
+import { loadTextureAssets, appearance, voxelShape, variantKey } from './textures.js';
 
 const Y_MIN = -64;
 const Y_MAX = 319;
@@ -287,8 +287,12 @@ function shapeOf(name, states) {
     });
   }
   if (key === 'chain' || /_chain$/.test(key)) return mkShape('post', { w: 2 / 16 });
-  if (key === 'end_rod') return mkShape('post', { w: 4 / 16 });
-  if (/(^|_)lightning_rod$/.test(key)) return mkShape('post', { w: 4 / 16 });
+  if (key === 'end_rod') {
+    return mkShape('rod', { facing: stateNum(s, 'facing_direction'), light: 0 });
+  }
+  if (/(^|_)lightning_rod$/.test(key)) {
+    return mkShape('rod', { facing: stateNum(s, 'facing_direction'), light: 1 });
+  }
   if (key === 'lantern' || key === 'soul_lantern' || /_lantern$/.test(key)) return mkShape('lantern');
   if (key === 'hopper') return mkShape('hopper');
   if (key.includes('cauldron')) return mkShape('basin');
@@ -420,6 +424,7 @@ function decodeChunk(msg) {
   const cat = [0]; // categoría de conexión (valla, muro, panel...)
   const cut = [0]; // 1 = su textura necesita descarte alfa (cutout)
   const airFlag = [1];
+  const infos = []; // info de apariencia por índice de paleta
   const codes = new Uint16Array(CHUNK_VOL);
   const occupied = new Uint8Array(SECTIONS);
   for (const sec of msg.sections || []) {
@@ -432,7 +437,8 @@ function decodeChunk(msg) {
       const nm = palette[i].name || 'minecraft:air';
       const shape = shapeOf(nm, palette[i].states);
       const orient = axisOf(nm, palette[i].states);
-      const cacheKey = nm + '#' + (shape ? shape.key : '') + '#' + orient;
+      const cacheKey = nm + '#' + (shape ? shape.key : '') + '#' + orient +
+        '#' + variantKey(nm, palette[i].states);
       let idx = nameIndex.get(cacheKey);
       if (idx === undefined) {
         idx = names.length;
@@ -441,7 +447,8 @@ function decodeChunk(msg) {
         nameIndex.set(cacheKey, idx);
         shapes[idx] = shape;
         axes[idx] = orient;
-        const info = appearance(nm);
+        const info = appearance(nm, palette[i].states);
+        infos[idx] = info;
         full[idx] = info.opaque && !shape ? 1 : 0;
         cover[idx] = coverOf(shape, info);
         cat[idx] = categoryOf(nm.replace(/^minecraft:/, ''));
@@ -478,7 +485,7 @@ function decodeChunk(msg) {
   const tints = new Float32Array(n * 9);
   const tintPacked = new Uint32Array(n * 3);
   for (let i = 0; i < n; i++) {
-    const info = appearance(names[i]);
+    const info = infos[i] || appearance(names[i]);
     tiles[i * 3] = Math.max(0, info.tiles[0]);
     tiles[i * 3 + 1] = Math.max(0, info.tiles[1]);
     tiles[i * 3 + 2] = Math.max(0, info.tiles[2]);
@@ -1206,6 +1213,35 @@ function emitEnchant(ctx, mesh, x, y, z, idx, group) {
   emitBox(ctx, mesh, x, y, z, idx, group, ...box(3 / 16, 12 / 16, 5 / 16, 13 / 16, 15 / 16, 11 / 16));
 }
 
+function emitBed(ctx, mesh, x, y, z, idx, group, shape) {
+  emitBox(ctx, mesh, x, y, z, idx, group, ...box(0, 3 / 16, 0, 1, 9 / 16, 1));
+  // extremo lejano: el opuesto a la otra mitad de la cama (cabeza/pies)
+  let far = -1;
+  for (let side = 0; side < 4; side++) {
+    if (/(^|_)bed$/.test(keyAt(ctx, x, y, z, side))) { far = side ^ 1; break; }
+  }
+  if (far < 0) far = shape.head ? 3 : 2;
+  const b0 = [0, 9 / 16, 0], b1 = [1, 11 / 16, 1];
+  if (far === 0) { b0[0] = 11 / 16; b1[0] = 1; }
+  else if (far === 1) { b0[0] = 0; b1[0] = 5 / 16; }
+  else if (far === 2) { b0[2] = 11 / 16; b1[2] = 1; }
+  else { b0[2] = 0; b1[2] = 5 / 16; }
+  if (shape.head) emitBox(ctx, mesh, x, y, z, idx, group, b0, b1);
+  // patas en las dos esquinas del extremo lejano
+  const ax = far < 2 ? far : 2; // eje del extremo (0 = x, 2 = z)
+  const pe = far === 0 || far === 2 ? 1 : 0; // borde del extremo
+  const lo = pe ? 13 / 16 : 0, hi = pe ? 1 : 3 / 16;
+  for (const corner of [0, 1]) {
+    const c0 = corner ? 13 / 16 : 0, c1 = corner ? 1 : 3 / 16;
+    const l0 = [0, 0, 0], l1 = [1, 0, 0];
+    l0[ax] = lo; l1[ax] = hi;
+    const other = ax === 0 ? 2 : 0;
+    l0[other] = c0; l1[other] = c1;
+    l1[1] = 3 / 16;
+    emitBox(ctx, mesh, x, y, z, idx, group, l0, l1);
+  }
+}
+
 function emitBush(ctx, mesh, x, y, z, idx, group) {
   emitBox(ctx, mesh, x, y, z, idx, group, ...box(0, 5 / 16, 0, 1, 1, 1));
   emitCross(ctx, mesh, x, y, z, idx, null);
@@ -1486,6 +1522,46 @@ function emitPost(ctx, mesh, x, y, z, idx, group, shape) {
     ...box(0.5 - h, 0, 0.5 - h, 0.5 + h, 1, 0.5 + h));
 }
 
+// Orienta una caja del modelo "de pie" (eje +Y) a la dirección `facing`
+// de Bedrock: 0 abajo, 1 arriba, 2 norte, 3 sur, 4 oeste, 5 este.
+function orientFromUp(p, facing) {
+  const [x, y, z] = p;
+  if (facing === 0) return [x, 1 - y, z];
+  if (facing === 2) return [x, z, 1 - y];
+  if (facing === 3) return [x, z, y];
+  if (facing === 4) return [1 - y, z, x];
+  if (facing === 5) return [y, z, x];
+  return [x, y, z];
+}
+
+function orientBoxUp(b, facing) {
+  const min = [Infinity, Infinity, Infinity];
+  const max = [-Infinity, -Infinity, -Infinity];
+  for (const px of [b[0], b[3]]) {
+    for (const py of [b[1], b[4]]) {
+      for (const pz of [b[2], b[5]]) {
+        const p = orientFromUp([px, py, pz], facing);
+        for (let a = 0; a < 3; a++) {
+          min[a] = Math.min(min[a], p[a]);
+          max[a] = Math.max(max[a], p[a]);
+        }
+      }
+    }
+  }
+  return [min[0], min[1], min[2], max[0], max[1], max[2]];
+}
+
+function emitRod(ctx, mesh, x, y, z, idx, group, shape) {
+  const facing = shape.facing >= 0 ? shape.facing : 1;
+  const boxes = shape.light
+    ? [[7, 0, 7, 9, 12, 9], [6, 12, 6, 10, 16, 10]]
+    : [[6, 0, 6, 10, 1, 10], [7, 1, 7, 9, 16, 9]];
+  for (const b of boxes) {
+    const r = orientBoxUp(b.map((v) => v / 16), facing);
+    emitBox(ctx, mesh, x, y, z, idx, group, r.slice(0, 3), r.slice(3));
+  }
+}
+
 function emitLantern(ctx, mesh, x, y, z, idx, group) {
   const hanging = isFullCode(ctx, ctx.at(x, y + 1, z));
   const base = hanging ? 8 / 16 : 0;
@@ -1714,10 +1790,11 @@ function emitShape(ctx, mesh, x, y, z, idx, group, shape) {
       emitBox(ctx, mesh, x, y, z, idx, group, ...box(0, 0, 0, 1, 1 / 16, 1));
       break;
     case 'bed':
-      emitBox(ctx, mesh, x, y, z, idx, group, ...box(0, 0, 0, 1, 9 / 16, 1));
+      emitBed(ctx, mesh, x, y, z, idx, group, shape);
       break;
     case 'chest':
-      emitBox(ctx, mesh, x, y, z, idx, group, ...box(1 / 16, 0, 1 / 16, 15 / 16, 14 / 16, 15 / 16));
+      emitBox(ctx, mesh, x, y, z, idx, group, ...box(1 / 16, 0, 1 / 16, 15 / 16, 10 / 16, 15 / 16));
+      emitBox(ctx, mesh, x, y, z, idx, group, ...box(1 / 16, 10 / 16, 1 / 16, 15 / 16, 14 / 16, 15 / 16));
       break;
     case 'cactus':
       emitBox(ctx, mesh, x, y, z, idx, group, ...box(1 / 16, 0, 1 / 16, 15 / 16, 1, 15 / 16));
@@ -1753,6 +1830,7 @@ function emitShape(ctx, mesh, x, y, z, idx, group, shape) {
       break;
     case 'wall_plant': emitWallPlant(ctx, mesh, x, y, z, idx, group); break;
     case 'post': emitPost(ctx, mesh, x, y, z, idx, group, shape); break;
+    case 'rod': emitRod(ctx, mesh, x, y, z, idx, group, shape); break;
     case 'lantern': emitLantern(ctx, mesh, x, y, z, idx, group); break;
     case 'hopper': emitHopper(ctx, mesh, x, y, z, idx, group); break;
     case 'basin': emitBasin(ctx, mesh, x, y, z, idx, group); break;
@@ -1778,7 +1856,6 @@ function emitShape(ctx, mesh, x, y, z, idx, group, shape) {
   }
 }
 
-const CROSS_UV = [0, 1, 1, 1, 1, 0, 0, 0];
 
 // ------------------------------------------------- espera a vecinos del tile
 // máscara de vecinos laterales presentes: 1 +x, 2 -x, 4 +z, 8 -z
@@ -1817,24 +1894,34 @@ function wakeWaiters() {
   }
 }
 
+// Cruz oficial (geometry.cross del propio juego): dos planos de 20.4 px
+// girados ±45° alrededor del centro, no dos planos alineados a los ejes.
+const CROSS_HALF = 20.4 / 32; // en bloques
 function emitCross(ctx, mesh, x, y, z, idx, shape) {
   // plantas dobles: la mitad superior usa la textura de arriba y la inferior
   // la de abajo; una flor simple usa la lateral para ambas
   const face = shape && shape.upper !== undefined ? (shape.upper ? 0 : 2) : 1;
   const tile = ctx.tiles[idx * 3 + face];
   const color = ctx.tintPacked[idx * 3 + face];
+  const S = Math.SQRT1_2;
   for (let plane = 0; plane < 2; plane++) {
-    // coordenadas en 1/16 exactos: el vértice se empaqueta en esa rejilla
-    const ax = 2 / 16, az = plane === 0 ? 2 / 16 : 14 / 16;
-    const bx = 14 / 16, bz = plane === 0 ? 14 / 16 : 2 / 16;
+    const dx = (plane === 0 ? S : -S) * CROSS_HALF;
+    const dz = S * CROSS_HALF;
+    const ax = 0.5 - dx, az = 0.5 - dz;
+    const bx = 0.5 + dx, bz = 0.5 + dz;
+    // [x, y, z, u, v] con v=0 arriba y v=15 abajo (como el resto del atlas)
+    const pts = [
+      [ax, 0, az, 0, 15], [bx, 0, bz, 15, 15],
+      [bx, 1, bz, 15, 0], [ax, 1, az, 0, 0],
+    ];
     for (let flip = 0; flip < 2; flip++) {
-      for (let c = 0; c < 4; c++) {
-        const useB = flip ? (c === 0 || c === 3) : (c === 1 || c === 2);
-        const u = CROSS_UV[c * 2], v = CROSS_UV[c * 2 + 1];
-        mesh.vertexP(Math.round((x + (useB ? bx : ax)) * 16),
-          Math.round((y + (c >= 2 ? 1 : 0) + 64) * 16),
-          Math.round((z + (useB ? bz : az)) * 16),
-          tile | ((u ? 15 : 0) << 12) | ((v ? 15 : 0) << 16) | (255 << 20), color);
+      const order = flip ? [1, 0, 3, 2] : [0, 1, 2, 3];
+      for (const k of order) {
+        const p = pts[k];
+        mesh.vertexP(Math.round((x + p[0]) * 16),
+          Math.round((y + p[1] + 64) * 16),
+          Math.round((z + p[2]) * 16),
+          tile | (p[3] << 12) | (p[4] << 16) | (255 << 20), color);
       }
     }
   }

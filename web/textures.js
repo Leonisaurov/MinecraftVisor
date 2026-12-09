@@ -20,6 +20,7 @@ const WOODS = ['oak', 'spruce', 'birch', 'jungle', 'acacia', 'dark_oak',
 let ATLAS = null;
 let BLOCKS = null;
 let SHAPES = null;
+let VARIANTS = {};
 let TILE_CACHE = new Map();
 
 export async function loadTextureAssets(base = 'assets/') {
@@ -31,9 +32,10 @@ export async function loadTextureAssets(base = 'assets/') {
     pitch: data.pitch || data.tile, width: data.width, height: data.height };
   BLOCKS = data.blocks;
   SHAPES = (shapeData && shapeData.shapes) || {};
+  VARIANTS = data.variants || {};
   TILE_CACHE = new Map();
   return { tiles: Object.keys(BLOCKS).length, shapes: Object.keys(SHAPES).length,
-    cols: ATLAS.cols };
+    variants: Object.keys(VARIANTS).length, cols: ATLAS.cols };
 }
 
 // Cajas exactas (en 1/16 de bloque) de una forma de Bedrock, si se conoce.
@@ -201,9 +203,31 @@ function defaultTiles(group, key) {
   return [0, 0, 0];
 }
 
-// info cacheada por nombre de bloque
-export function appearance(name) {
-  let info = TILE_CACHE.get(name);
+// Textura que depende del estado (bayas por crecimiento, lámpara encendida,
+// raíles energizados...). Devuelve null si el bloque no tiene variantes.
+function variantOf(name, states) {
+  if (!states) return null;
+  const rules = VARIANTS[name.replace(/^minecraft:/, '')];
+  if (!rules) return null;
+  for (const state of Object.keys(rules)) {
+    const raw = states[state] !== undefined ? states[state] : states['minecraft:' + state];
+    if (raw === undefined) continue;
+    const tile = rules[state][String(raw)];
+    if (tile !== undefined) return { key: state + '=' + raw, tile };
+  }
+  return null;
+}
+
+export function variantKey(name, states) {
+  const v = variantOf(name, states);
+  return v ? v.key : '';
+}
+
+// info cacheada por nombre de bloque (y variante de estado)
+export function appearance(name, states) {
+  const variant = variantOf(name, states);
+  const cacheKey = variant ? name + '|' + variant.key : name;
+  let info = TILE_CACHE.get(cacheKey);
   if (info) return info;
   const key = name.replace(/^minecraft:/, '');
   const air = isAir(name);
@@ -226,6 +250,7 @@ export function appearance(name) {
     if (tiles[2] < 0) tiles[2] = tiles[1];
     if (tiles[1] < 0) tiles = defaultTiles(group, key);
   }
+  if (variant) tiles = [variant.tile, variant.tile, variant.tile];
   const base = materialColor(key);
   const faceTints = [[1, 1, 1], [1, 1, 1], [1, 1, 1]];
   const tint = (color) => {
@@ -247,7 +272,7 @@ export function appearance(name) {
     tints: [top, side, bottom],
     fallback: base,
   };
-  TILE_CACHE.set(name, info);
+  TILE_CACHE.set(cacheKey, info);
   return info;
 }
 

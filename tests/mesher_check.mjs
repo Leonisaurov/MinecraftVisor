@@ -131,6 +131,11 @@ const palette3 = [
   B('unpowered_comparator', { 'minecraft:cardinal_direction': 'north', output_subtract_bit: 0 }),
   B('honey_block'),
   B('oak_hanging_sign', { hanging: 0, attached_bit: 0 }),
+  B('sweet_berry_bush', { growth: 3 }),
+  B('bed', { head_piece_bit: 1, direction: 0 }),
+  B('bed', { head_piece_bit: 0, direction: 0 }),
+  B('chest', { direction: 2 }),
+  B('end_rod', { facing_direction: 2 }),
 ];
 
 const placements3 = [
@@ -151,6 +156,10 @@ const placements3 = [
   [12, 0, 2, 13], // comparador
   [14, 0, 2, 14], // bloque de miel
   [15, 0, 0, 15], // cartel colgante
+  [5, 0, 3, 16], // bayas dulces en su etapa 3
+  [10, 0, 4, 17], [10, 0, 5, 18], // cama: cabecera y pies
+  [3, 0, 3, 19], // cofre
+  [13, 0, 3, 20], // end rod tumbado
 ];
 
 function section(cy, pal, place) {
@@ -240,8 +249,10 @@ const poppyTile = tileOf('poppy');
 const flowerQuads = byTile(poppyTile);
 ok(flowerQuads.length === 4, `flor: ${flowerQuads.length} quads, se esperaban 4`);
 for (const q of flowerQuads) {
-  ok(within(span(q, 'x'), 0.75, 0.75) && within(span(q, 'z'), 0.75, 0.75),
-    'flor: el plano en cruz no mide 0.7');
+  // 20.4 px en diagonal, cuantizados a la rejilla de 1/16 del vértice
+  ok(within(span(q, 'x'), 14 / 16, 14 / 16) &&
+    within(span(q, 'z'), 14 / 16, 14 / 16),
+    'flor: el plano en cruz no ocupa el bloque en diagonal');
   ok(within(span(q, 'y'), 1, 1), 'flor: no ocupa el alto del bloque');
 }
 
@@ -489,6 +500,37 @@ const hangingSign = cellQuads('oak_hanging_sign', 15, Y3, 0);
 ok(hangingSign.some((q) => Math.min(...vals(q, 'y')) < Y3 + 10 / 16 - EPS) &&
   hangingSign.some((q) => Math.max(...vals(q, 'y')) >= Y3 + 1 - EPS),
   'cartel colgante: faltan tabla o cadenas');
+
+// texturas por estado: la bayas en etapa 3 debe usar su textura, no la base
+const berryTile = blockTiles.variants.sweet_berry_bush.growth['3'];
+const berry = quads.filter((q) => inCell(q, 5, Y3, 3, 6, Y3 + 1, 4));
+ok(berry.length > 0 && berry.every((q) => q[0].tile === berryTile),
+  'bayas dulces: no usan la textura de su estado de crecimiento');
+
+// cama: base, almohada en la cabecera y patas en el extremo lejano
+const bedHead = quads.filter((q) => inCell(q, 10, Y3, 4, 11, Y3 + 1, 5));
+ok(bedHead.some((q) => Math.max(...vals(q, 'y')) >= Y3 + 11 / 16 - EPS &&
+  Math.max(...vals(q, 'z')) <= 4 + 5 / 16 + EPS),
+  'cama: falta la almohada en el extremo de la cabecera');
+ok(bedHead.some((q) => Math.max(...vals(q, 'y')) <= Y3 + 3 / 16 + EPS),
+  'cama: faltan las patas');
+const bedFoot = quads.filter((q) => inCell(q, 10, Y3, 5, 11, Y3 + 1, 6));
+ok(!bedFoot.some((q) => Math.max(...vals(q, 'y')) > Y3 + 9 / 16 + EPS),
+  'cama: la almohada no debe estar en los pies');
+ok(bedFoot.some((q) => Math.min(...vals(q, 'z')) >= 5 + 13 / 16 - EPS),
+  'cama: patas de los pies en el extremo equivocado');
+
+const chest = quads.filter((q) => inCell(q, 3, Y3, 3, 4, Y3 + 1, 4));
+ok(chest.some((q) => Math.max(...vals(q, 'y')) <= Y3 + 10 / 16 + EPS) &&
+  chest.some((q) => Math.min(...vals(q, 'y')) >= Y3 + 10 / 16 - EPS &&
+    Math.max(...vals(q, 'y')) >= Y3 + 14 / 16 - EPS),
+  'cofre: no tiene cuerpo y tapa separados');
+
+const endRod = quads.filter((q) => inCell(q, 13, Y3, 3, 14, Y3 + 1, 4));
+ok(endRod.length > 0 &&
+  within(extent(endRod, 'x')[1] - extent(endRod, 'x')[0], 4 / 16, 4 / 16) &&
+  within(extent(endRod, 'z')[1] - extent(endRod, 'z')[0], 1, 1),
+  'end rod: no está tumbado hacia el norte');
 
 // ---------------------------------------------------------------- resultado
 if (fails.length) {

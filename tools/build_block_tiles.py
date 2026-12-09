@@ -101,6 +101,30 @@ def variants(name):
     return out
 
 
+# Texturas que dependen del estado del bloque: estado -> valor -> nombre de
+# textura lógica. Se resuelven contra el atlas al generar block-tiles.json.
+VARIANT_RULES = {
+    'sweet_berry_bush': {
+        'growth': {'0': 'sweet_berry_bush_stage0', '1': 'sweet_berry_bush_stage1',
+                   '2': 'sweet_berry_bush_stage2', '3': 'sweet_berry_bush_stage3'},
+    },
+    'redstone_lamp': {
+        'lit': {'0': 'redstone_lamp_off', '1': 'redstone_lamp_on'},
+        'powered': {'0': 'redstone_lamp_off', '1': 'redstone_lamp_on'},
+        'redstone_lamp': {'0': 'redstone_lamp_off', '1': 'redstone_lamp_on'},
+    },
+    'golden_rail': {
+        'rail_data_bit': {'0': 'rail_golden', '1': 'rail_golden_powered'},
+    },
+    'detector_rail': {
+        'rail_data_bit': {'0': 'rail_detector', '1': 'rail_detector_powered'},
+    },
+    'activator_rail': {
+        'rail_data_bit': {'0': 'rail_activator', '1': 'rail_activator_powered'},
+    },
+}
+
+
 class Resolver:
     def __init__(self, atlas, terrain):
         self.atlas = atlas
@@ -204,6 +228,20 @@ def main() -> int:
                 tint_mask |= 1 << face
         out[key] = tiles + [alpha_for(resolver, tiles[1]), tint_mask]
 
+    variants_out = {}
+    for block_name, rules in VARIANT_RULES.items():
+        block_rules = {}
+        for state_name, values in rules.items():
+            resolved_values = {}
+            for value, texture in values.items():
+                tile = resolver.name_tile(texture)
+                if tile is not None:
+                    resolved_values[value] = tile
+            if resolved_values:
+                block_rules[state_name] = resolved_values
+        if block_rules:
+            variants_out[block_name] = block_rules
+
     resolved = sum(1 for v in out.values() if v[1] >= 0)
     path = os.path.join(args.assets, 'block-tiles.json')
     with open(path, 'w') as fh:
@@ -211,8 +249,9 @@ def main() -> int:
                    'pitch': atlas.get('pitch', atlas['tile']),
                    'cols': atlas['cols'],
                    'width': atlas['width'], 'height': atlas['height'],
-                   'blocks': out}, fh, separators=(',', ':'))
-    print(f'bloques {len(out)} · con textura {resolved} · sin {len(out) - resolved}')
+                   'blocks': out, 'variants': variants_out}, fh, separators=(',', ':'))
+    print(f'bloques {len(out)} · con textura {resolved} · sin {len(out) - resolved}'
+          f' · variantes por estado {sum(len(v) for v in variants_out.values())}')
     for item in missing[:30]:
         print('  falta', item)
     return 0
