@@ -116,7 +116,7 @@ class SeedSource:
         s = self.seed
         xs = np.arange(16, dtype=np.float64) + cx * 16
         zs = np.arange(16, dtype=np.float64) + cz * 16
-        X, Z = np.meshgrid(xs, zs, indexing="ij")
+        X, Z = np.meshgrid(xs, zs, indexing="ij", sparse=True)
         cont = fbm2_np(s, X * 0.0011, Z * 0.0011, 10, 5)
         hills = fbm2_np(s, X * 0.0060, Z * 0.0060, 20, 4)
         mount = fbm2_np(s, X * 0.0024, Z * 0.0024, 30, 4)
@@ -155,11 +155,11 @@ class SeedSource:
         # decisiones de árbol/vegetación en bloque (mismo hash, vectorizado)
         xs = np.arange(2, 14) + cx * 16
         zs = np.arange(2, 14) + cz * 16
-        TX, TZ = np.meshgrid(xs, zs, indexing="ij")
+        TX, TZ = np.meshgrid(xs, zs, indexing="ij", sparse=True)
         treeRoll = rand01_np(s, TX, 7, TZ, 200)
         xs16 = np.arange(16) + cx * 16
         zs16 = np.arange(16) + cz * 16
-        VX, VZ = np.meshgrid(xs16, zs16, indexing="ij")
+        VX, VZ = np.meshgrid(xs16, zs16, indexing="ij", sparse=True)
         vegRoll = rand01_np(s, VX, 11, VZ, 210)
         for lx in range(2, 14):
             for lz in range(2, 14):
@@ -305,7 +305,10 @@ class SeedSource:
                 inverse = None
                 bits = 0
             else:
-                uniq, inverse = np.unique(flat, return_inverse=True)
+                # IDs are dense and bounded by NAMES: no sort of 4096 voxels.
+                present = np.bincount(flat, minlength=len(NAMES)) != 0
+                uniq = np.flatnonzero(present)
+                inverse = (np.cumsum(present) - 1)[flat]
                 bits = min(max(1, (len(uniq) - 1).bit_length()), 16)
             words = _pack(inverse.astype(np.uint32), bits) if inverse is not None \
                 else np.zeros(0, dtype=np.uint32)

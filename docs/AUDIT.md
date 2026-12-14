@@ -1,0 +1,24 @@
+# Auditoría de MinecraftVisor
+
+Rama aislada: chatgpt/visor-audit. Base: a45926a7a5be1d2108170b2329b016d0f33159eb. No se modifica main.
+
+## Hitos comprobados en CI
+- [49225999206](https://github.com/Leonisaurov/MinecraftVisor/actions/runs/49225999206): línea base, Python, Node y Chromium WebGL2/SwiftShader.
+- [49226952221](https://github.com/Leonisaurov/MinecraftVisor/actions/runs/49226952221): paletas vecinas, claves espaciales, margen de empaquetado, nenúfar y UV.
+- [49227597575](https://github.com/Leonisaurov/MinecraftVisor/actions/runs/49227597575): conectividad por cara, origen flotante, grafo de columnas vacías.
+- [49227927329](https://github.com/Leonisaurov/MinecraftVisor/actions/runs/49227927329): culling de frustum por sección y A/B en escena fija con 169 chunks.
+
+| Escena | Quads antes | Quads después | Draw calls antes/después | Píxeles diferentes |
+| --- | ---: | ---: | ---: | ---: |
+| Aérea | 281284 | 113924 | 255/145 | 0/576000 |
+| Suelo | 122768 | 66842 | 111/111 | 0/576000 |
+
+No son benchmarks de GPU física. El tiempo CPU de envío aéreo aumentó de 0.4 a 0.65 ms (mediana de seis muestras), por lo que la reducción de quads no se debe extrapolar a FPS.
+
+## Generador procedural
+Compartir prefijos de hash, rejillas dispersas y paleta por histograma en vez de sort. 260 chunks comparados con la base: SHA-256 del JSON canónico concatenado cd7eca8cc00fa8eecd729173379379d94857733775bd0fb8b1fb4bc7e8b586d3. La prueba de referencia fija este resultado. A/B local de seis repeticiones alternadas de 49 chunks: mediana 0.798 s antes, 0.480 s después; los ensayos separados fueron ruidosos y no se garantiza esta mejora en todos los equipos. Se descartó paralelismo por hilos porque empeoró el rendimiento local.
+
+## Validación y límites
+Ejecutar python -m unittest discover -s tests -v y node tests/{camera,mesher,renderer,visibility}_check.mjs individualmente. CI produce capturas, métricas y ZIP de fuentes.
+
+Pendientes: dependencia mcbe_edit (MinecraftBedrockEditor no accesible al momento de la auditoría), mundos reales de referencia, storages múltiples y agua, biomas 3D, iluminación, modelos/estados y entidades, resource packs, precisión de modelos fuera de margen, remallado entre workers, conectividad a través de chunks todavía desconocidos, LOD distante, streaming binario y mediciones en GPU física. El generador actual es aproximado: no es el generador oficial de Bedrock. No afirmar fidelidad del 100%.
