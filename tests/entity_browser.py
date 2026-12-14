@@ -1,0 +1,28 @@
+import base64,json,sys
+from pathlib import Path
+from PIL import Image,ImageChops
+from playwright.sync_api import sync_playwright
+out=Path(sys.argv[1]);errors=[]
+with sync_playwright() as pw:
+    browser=pw.chromium.launch(args=["--use-angle=swiftshader","--enable-unsafe-swiftshader"])
+    page=browser.new_page(viewport={"width":960,"height":600})
+    page.on("pageerror",lambda e:errors.append(str(e)))
+    page.goto("http://127.0.0.1:8770/")
+    page.wait_for_function("__visor.stats().meshes===1 && __visor.stats().pending===0 && __visor.stats().entities===4",timeout=90000)
+    page.evaluate("__visor.setPose(8,2.65,12,0,-.24)")
+    page.wait_for_timeout(500)
+    def snap(name):
+        p=out/("entity-"+name+".png");p.write_bytes(base64.b64decode(page.evaluate("__visor.capture()").split(",",1)[1]))
+        return Image.open(p).convert("RGB"),page.evaluate("__visor.stats()")
+    on,stats=snap("on")
+    page.evaluate("""() => {const e=document.getElementById('show-entities');e.checked=false;e.dispatchEvent(new Event('change'));}""")
+    off,_=snap("off")
+    page.evaluate("""() => {const e=document.getElementById('show-entities');e.checked=true;e.dispatchEvent(new Event('change'));}""")
+    restored,_=snap("restored")
+    delta=sum(p!=(0,0,0) for p in ImageChops.difference(on,off).getdata())
+    restore=sum(p!=(0,0,0) for p in ImageChops.difference(on,restored).getdata())
+    report={"stats":stats,"changed_pixels":delta,"restored_pixel_difference":restore,"errors":errors,"source":"Mojang/bedrock-samples@8f675ac1018d3c170a8cc1027421275c7867ad2b","fixture":"synthetic actors, original geometry and texture"}
+    (out/"entity.json").write_text(json.dumps(report,indent=2))
+    assert stats["entityModels"]["models"]==1 and stats["render"]["entityDraws"]==4 and stats["render"]["entityTriangles"]==4*8*12
+    assert delta>500 and restore==0 and not errors,report
+    browser.close()

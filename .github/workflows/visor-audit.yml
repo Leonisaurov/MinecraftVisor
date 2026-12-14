@@ -29,6 +29,7 @@ jobs:
           node tests/lighting_check.mjs
           node tests/atlas_animation_check.mjs
           node tests/biome_tint_check.mjs
+          node tests/entity_models_check.mjs
       - name: Archive exact source revision
         run: git archive --format=zip --output=visor-source.zip HEAD
       - uses: actions/upload-artifact@v4
@@ -301,3 +302,47 @@ jobs:
         with:
           name: visor-world-reference
           path: world-evidence/
+  entity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: |
+          python -m pip install numpy pillow playwright
+          python -m playwright install --with-deps chromium
+      - uses: actions/checkout@v4
+        with:
+          repository: Mojang/bedrock-samples
+          ref: 8f675ac1018d3c170a8cc1027421275c7867ad2b
+          path: entity-reference
+          sparse-checkout-cone: false
+          sparse-checkout: |
+            resource_pack/entity/chicken.entity.json
+            resource_pack/models/entity/chicken.geo.json
+            resource_pack/textures/entity/chicken/chicken.png
+          persist-credentials: false
+      - name: Import and render original chicken model
+        shell: bash
+        run: |
+          mkdir -p entity-evidence
+          python tools/build_entity_models.py --pack entity-reference/resource_pack --entity minecraft:chicken >entity-evidence/import.json
+          node tests/entity_models_check.mjs --imported >entity-evidence/geometry.log
+          PYTHONPATH=. python tests/entity_fixture.py >entity-evidence/server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..100}; do
+            if curl -fsS http://127.0.0.1:8770/api/status >entity-evidence/status.json; then break; fi
+            sleep .2
+          done
+          PYTHONPATH=. python tests/entity_browser.py entity-evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: visor-entity-reference
+          path: entity-evidence/

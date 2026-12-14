@@ -1,0 +1,87 @@
+// Static subset of modern Bedrock cuboid geometry; no animation or Molang.
+const vec=(v,n)=>Array.isArray(v)&&v.length===n&&v.every(Number.isFinite);
+const zero=[0,0,0],rad=Math.PI/180;
+export function rotateAround(p,pivot,r){
+  let [x,y,z]=p.map((v,i)=>v-pivot[i]);
+  let c=Math.cos(r[0]*rad),s=Math.sin(r[0]*rad);[y,z]=[c*y-s*z,s*y+c*z];
+  c=Math.cos(r[1]*rad);s=Math.sin(r[1]*rad);[x,z]=[c*x+s*z,-s*x+c*z];
+  c=Math.cos(r[2]*rad);s=Math.sin(r[2]*rad);[x,y]=[c*x-s*y,s*x+c*y];
+  return [x+pivot[0],y+pivot[1],z+pivot[2]];
+}
+export function actorYaw(yaw=0){const a=(180-(Number.isFinite(yaw)?yaw:0))*rad;return [Math.cos(a),Math.sin(a)];}
+export function eligibleEntity(e){
+  return e&&typeof e.id==='string'&&[e.x,e.y,e.z].every(Number.isFinite)&&!e.baby&&
+    (!e.variant||e.variant===0)&&(!e.markVariant||e.markVariant===0);
+}
+function boxUV(uv,size){
+  const [u,v]=uv,[w,h,d]=size;
+  return {west:[u,v+d,d,h],north:[u+d,v+d,w,h],east:[u+d+w,v+d,d,h],south:[u+2*d+w,v+d,w,h],
+    up:[u+d,v,w,d],down:[u+d+w,v,w,d]};
+}
+const faces=[
+  ['west',[[0,1,0],[0,0,0],[0,0,1],[0,1,1]],.72],
+  ['east',[[1,1,1],[1,0,1],[1,0,0],[1,1,0]],.82],
+  ['north',[[1,1,0],[1,0,0],[0,0,0],[0,1,0]],.86],
+  ['south',[[0,1,1],[0,0,1],[1,0,1],[1,1,1]],.76],
+  ['up',[[0,1,0],[0,1,1],[1,1,1],[1,1,0]],1],
+  ['down',[[0,0,1],[0,0,0],[1,0,0],[1,0,1]],.60],
+];
+export function buildEntityMesh(g){
+  const width=g?.description?.texture_width,height=g?.description?.texture_height;
+  if(!Number.isFinite(width)||!Number.isFinite(height)||width<=0||height<=0||
+     !Array.isArray(g.bones)||g.bones.length>256)throw Error('invalid entity geometry');
+  const byName=new Map();
+  for(const b of g.bones){
+    if(typeof b.name!=='string'||byName.has(b.name)||b.bind_pose_rotation||b.poly_mesh||b.texture_meshes||
+       !vec(b.pivot??zero,3)||!vec(b.rotation??zero,3))throw Error('unsupported bone');
+    byName.set(b.name,b);
+  }
+  const chains=new Map();
+  function chain(b,seen=new Set()){
+    if(chains.has(b.name))return chains.get(b.name);
+    if(seen.has(b.name))throw Error('cyclic bone hierarchy');
+    seen.add(b.name);
+    let path=[b];
+    if(b.parent){const parent=byName.get(b.parent);if(!parent)throw Error('missing parent');path=path.concat(chain(parent,seen));}
+    seen.delete(b.name);chains.set(b.name,path);return path;
+  }
+  const vertices=[];let radius=0,cubes=0;
+  for(const b of g.bones){
+    const bones=chain(b);
+    for(const c of b.cubes||[]){
+      if(++cubes>2048||!vec(c.origin,3)||!vec(c.size,3)||c.size.some(v=>v<0)||
+        !vec(c.rotation??zero,3)||c.pivot&&!vec(c.pivot,3))throw Error('invalid entity cube');
+      const inf=c.inflate??b.inflate??0;
+      if(!Number.isFinite(inf)||c.size.some(v=>v+2*inf<0))throw Error('invalid cube inflate');
+      const pivot=c.pivot??c.origin.map((v,i)=>v+c.size[i]/2);
+      const uv=vec(c.uv,2)?boxUV(c.uv,c.size):c.uv;
+      if(!uv||typeof uv!=='object')throw Error('missing cube UV');
+      const mirror=c.mirror??b.mirror??false;
+      for(const [name,corners,shade] of faces){
+        const source=mirror&&name==='east'?'west':mirror&&name==='west'?'east':name;
+        const entry=uv[source];if(entry===undefined)continue;
+        const rect=Array.isArray(entry)?entry:[...(entry.uv||[]),...(entry.uv_size||[])];
+        if(!vec(rect,4))throw Error('unsupported per-face UV');
+        const [u,v,w,h]=rect;
+        const tex=[[u,v],[u,v+h],[u+w,v+h],[u+w,v]];
+        const points=corners.map(corner=>{
+          let p=corner.map((t,i)=>c.origin[i]-inf+t*(c.size[i]+2*inf));
+          p=rotateAround(p,pivot,c.rotation??zero);
+          for(const bone of bones)p=rotateAround(p,bone.pivot??zero,bone.rotation??zero);
+          p=p.map(v=>v/16);radius=Math.max(radius,Math.hypot(...p));return p;
+        });
+        for(const k of [0,1,2,0,2,3]){
+          const t=tex[mirror?3-k:k];
+          vertices.push(...points[k],t[0]/width,t[1]/height,shade);
+        }
+      }
+    }
+  }
+  if(!vertices.length)throw Error('empty entity model');
+  return {vertices:new Float32Array(vertices),radius,cubes,width,height};
+}
+export function loadEntityImage(src){
+  if(typeof src!=='string'||!src.startsWith('data:image/png;base64,')||src.length>4*1024*1024)
+    return Promise.reject(Error('invalid embedded entity texture'));
+  return new Promise((resolve,reject)=>{const img=new Image();img.onload=()=>resolve(img);img.onerror=()=>reject(Error('invalid PNG'));img.src=src;});
+}

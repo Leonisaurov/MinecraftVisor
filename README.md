@@ -293,3 +293,13 @@ Activa «Tintes de bioma guardado (pack)». La tabla inicial contiene los colore
 python tools/build_biome_colors.py --pack /ruta/resource_pack --ids /ruta/biome_id_map.json --out web/assets/biome-colors.json
 ````
 El mapa de IDs debe corresponder a la versión del mundo. Se importan colores RGB fijos de hierba/follaje y agua, incluyendo el agua del formato legado; las referencias color_map se notifican y no se resuelven por aproximación. El modo no cambia la semilla procedural ni los LOD. Reinicia/recarga el visor después de cambiar la tabla. Ver [documentación Client Biomes](https://learn.microsoft.com/en-us/minecraft/creator/reference/content/clientbiomesreference/examples/clientbiomesoverview).
+
+### Entidades tridimensionales (modelos opcionales)
+Importa recursos del mismo pack con:
+
+```sh
+python -m pip install pillow
+python tools/build_entity_models.py --pack /ruta/resource_pack --entity minecraft:chicken
+```
+
+Recarga el visor. La opción Entidades controla modelos 3D disponibles y marcadores 2D para los demás. Se admite la pose estática base de geometrías modernas por huesos/cubos, con textura default; no las animaciones, Molang, bebés, equipo ni todas las variantes. Los estados no compatibles permanecen como marcadores. El manifest inicial está vacío; los modelos y texturas se importan localmente, no se descargan automáticamente durante el uso.

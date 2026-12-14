@@ -325,24 +325,10 @@ class WorldSource:
                 continue
             if not isinstance(data, dict):
                 continue
-            pos = data.get("Pos")
-            ident = data.get("identifier") or data.get("id")
-            if not ident or not isinstance(pos, list) or len(pos) != 3:
-                continue
-            try:
-                x, y, z = (float(pos[0]), float(pos[1]), float(pos[2]))
-            except (TypeError, ValueError):
-                continue
-            entity_dim = data.get("Dimension")
-            if not isinstance(entity_dim, int):
-                entity_dim = None
-            if dim is not None and entity_dim is not None and entity_dim != dim:
-                continue
-            out.append({
-                "id": str(ident),
-                "x": x, "y": y, "z": z,
-                "dim": entity_dim,
-            })
+            from .actor_data import actor_record
+            record = actor_record(data,dim)
+            if record is not None:
+                out.append(record)
         out.sort(key=lambda e: (e["id"], e["x"], e["z"]))
         return out
 

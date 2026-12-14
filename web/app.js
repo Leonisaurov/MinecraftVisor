@@ -1,3 +1,4 @@
+import { buildEntityMesh, loadEntityImage } from './entity_models.js';
 // MinecraftVisor · aplicación web
 import { Renderer } from './renderer.js';
 import { LodStream, atlasColors } from './lod.js';
@@ -33,6 +34,7 @@ const state = {
   inflight: 0,
   gen: 0,
   entities: [],
+  entityFetch:0,
   biomeProbe:null, biomeKey:'', biomeNext:0,
   showEntities: true,
   fog: true,
@@ -144,6 +146,17 @@ async function initRenderer() {
     const manifest=await fetch('assets/atlas-animation.json').then(r=>{if(!r.ok)throw Error('atlas animation HTTP '+r.status);return r.json();});
     $('animate-textures').disabled=state.renderer.setAnimations(manifest)===0;
   } catch(e){console.warn('Texturas animadas no disponibles:',String(e));}
+  // Optional pack models are loaded once; unsupported/missing actors retain the 2D overlay.
+  try {
+    const manifest=await fetch('assets/entity-models.json').then(r=>{if(!r.ok)throw Error('HTTP '+r.status);return r.json();});
+    if(manifest.version!==1||!Array.isArray(manifest.models)||manifest.models.length>64)throw Error('invalid entity manifest');
+    for(const model of manifest.models){
+      try {
+        const mesh=buildEntityMesh(model.geometry),image=await loadEntityImage(model.texture);
+        state.renderer.setEntityModel(model.id,mesh,image);
+      } catch(e){console.warn('Modelo no soportado '+model.id+': '+String(e));}
+    }
+  }catch(e){console.warn('Modelos de entidades no disponibles:',String(e));}
   const colors=atlasColors(state.atlasImage,atlasMeta(),appearance);
   state.lod=new LodStream(state.renderer,colors);
   state.resScale = state.renderer.resScale;
@@ -413,12 +426,13 @@ function neighborWorkers(cx,cz,owner) {
 }
 
 async function loadEntities() {
+  const request=++state.entityFetch,dim=state.dim;
+  state.entities=[];
   try {
-    const dim = state.dim;
-    const res = await fetch('/api/entities?dim=' + dim).then((r) => r.json());
-    state.entities = res.entities || [];
-  } catch {
-    state.entities = [];
+    const res=await fetch('/api/entities?dim='+dim).then(r=>{if(!r.ok)throw Error('HTTP '+r.status);return r.json();});
+    if(state.entityFetch===request&&state.dim===dim)state.entities=res.entities||[];
+  }catch {
+    if(state.entityFetch===request)state.entities=[];
   }
 }
 
@@ -584,7 +598,7 @@ function renderOpts(force = false) {
   const lodRadius=state.status?.lod&&state.dim===0&&state.lodRadius>state.radius?state.lodRadius:0;
   const far = lodRadius ? lodRadius*16+40 : nearFar;
   const fogColor = [0.62, 0.78, 0.95];
-  return { fov: state.fov, far, nearFar, lodRadius, nearRadius:state.radius, fogColor, fog: state.fog, maxChunks: state.maxChunks, force };
+  return { fov: state.fov, far, nearFar, lodRadius, nearRadius:state.radius, fogColor, fog: state.fog, maxChunks: state.maxChunks, entities:state.showEntities?state.entities:null, force };
 }
 
 // Captura en el mismo tick que el render: no hace falta preserveDrawingBuffer.
@@ -852,6 +866,7 @@ function drawEntities() {
   let drawn = 0;
   for (const [dist, e] of near) {
     if (drawn >= 60) break;
+    if(state.renderer.entityModelFor(e))continue;
     if (!state.renderer.sectionVisible(e.x, e.y, e.z)) continue; // tras el terreno
     const p = state.renderer.project(state.cam, e.x, e.y + 0.5, e.z, width, height);
     if (!p || p.x < 0 || p.x > width || p.y < 0 || p.y > height) continue;
@@ -1357,6 +1372,7 @@ window.__visor = {
       render: state.lastInfo,
       unsupportedLayers: [...state.chunks.values()].reduce((n, c) => n + (c.unsupportedLayers || 0), 0),
       decodeErrors: [...state.chunks.values()].reduce((n,c) => n + (c.decodeErrors || 0),0),
+      entityModels:state.renderer?.entityModelStats()||null,
       entities: state.entities.length,
       cam: { ...state.cam },
       dim: state.dim,

@@ -1,3 +1,4 @@
+import { actorYaw, eligibleEntity } from './entity_models.js';
 import { AtlasAnimator } from './atlas_animation.js';
 import { buildLodMesh, lodRuns, lodIndices, lodSkirtRuns, lodMask, lodCube, buildLodVegetation, lodTreeTier, TREE_STRIDE, worldLodRuns } from './lod.js';
 // Renderer WebGL2: mallas de chunks, cielo degradado, niebla y cámara.
@@ -194,6 +195,39 @@ void main() {
   outColor=vec4(mix(vRGB,uFogColor,fog),1.0);
 }`;
 
+const ENTITY_VS=`#version 300 es
+layout(location=0) in vec3 aPosition;
+layout(location=1) in vec2 aUV;
+layout(location=2) in float aShade;
+uniform mat4 uViewProj;
+uniform vec3 uOffset;
+uniform vec3 uCam;
+uniform vec2 uYaw;
+uniform float uScale;
+out vec2 vUV;
+out float vShade;
+out float vDist;
+void main(){
+  vec3 q=aPosition*uScale;
+  vec3 p=vec3(uYaw.x*q.x+uYaw.y*q.z,q.y,-uYaw.y*q.x+uYaw.x*q.z)+uOffset;
+  gl_Position=uViewProj*vec4(p,1.0);vUV=aUV;vShade=aShade;vDist=length(p-uCam);
+}`;
+const ENTITY_FS=`#version 300 es
+precision highp float;
+in vec2 vUV;
+in float vShade;
+in float vDist;
+uniform sampler2D uTexture;
+uniform vec3 uFogColor;
+uniform float uFogNear;
+uniform float uFogFar;
+out vec4 outColor;
+void main(){
+  vec4 t=texture(uTexture,vUV);if(t.a<.5)discard;
+  float fog=clamp((vDist-uFogNear)/max(1.0,uFogFar-uFogNear),0.0,1.0);
+  outColor=vec4(mix(t.rgb*vShade,uFogColor,fog),1.0);
+}`;
+
 const SKY_VS = `#version 300 es
 out vec2 vPos;
 void main() {
@@ -307,6 +341,7 @@ export class Renderer {
     this.prog = program(gl, WORLD_VS, WORLD_FS);
     this.cutoutProg = program(gl, WORLD_VS, WORLD_FS_CUTOUT);
     this.skyProg = program(gl, SKY_VS, SKY_FS);
+    this.entityModels=new Map();this.entityVersion=0;this.entityProg=null;
     this.lodTiles = new Map();
     this.lodVersion = 0;
     this.lodEbo=null;
@@ -593,6 +628,64 @@ export class Renderer {
     this._visVersion++;
   }
 
+  setEntityModel(id,mesh,image){
+    if(typeof id!=='string'||!mesh.vertices?.length||mesh.vertices.length%18||
+       image.width<1||image.height<1||image.width>2048||image.height>2048)throw Error('invalid entity mesh/texture');
+    const gl=this.gl;
+    if(!this.entityProg){
+      this.entityProg=program(gl,ENTITY_VS,ENTITY_FS);
+      this.entityLoc=Object.fromEntries(['uViewProj','uOffset','uCam','uYaw','uScale','uTexture','uFogColor','uFogNear','uFogFar']
+        .map(k=>[k,gl.getUniformLocation(this.entityProg,k)]));
+    }
+    const old=this.entityModels.get(id);
+    if(old){gl.deleteVertexArray(old.vao);gl.deleteBuffer(old.vbo);gl.deleteTexture(old.tex);}
+    const vao=gl.createVertexArray(),vbo=gl.createBuffer(),tex=gl.createTexture();
+    gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,vbo);gl.bufferData(gl.ARRAY_BUFFER,mesh.vertices,gl.STATIC_DRAW);
+    for(const [index,size,offset] of [[0,3,0],[1,2,12],[2,1,20]]){
+      gl.enableVertexAttribArray(index);gl.vertexAttribPointer(index,size,gl.FLOAT,false,24,offset);
+    }
+    gl.bindVertexArray(null);
+    gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,tex);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,image);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+    gl.bindTexture(gl.TEXTURE_2D,this.atlasTex);
+    this.entityModels.set(id,{vao,vbo,tex,count:mesh.vertices.length/6,bytes:mesh.vertices.byteLength+image.width*image.height*4,radius:mesh.radius});
+    this.entityVersion++;
+  }
+  entityModelFor(e){return eligibleEntity(e)?this.entityModels.get(e.id)||null:null;}
+  entityModelStats(){
+    return {models:this.entityModels.size,bytes:[...this.entityModels.values()].reduce((n,m)=>n+m.bytes,0)};
+  }
+  drawEntityModels(entities,camera,common,originX,originZ,fwd){
+    const gl=this.gl;
+    if(!entities?.length||!this.entityModels.size)return {draws:0,triangles:0};
+    const candidates=[];
+    for(const e of entities){
+      const m=this.entityModelFor(e);if(!m)continue;
+      const dx=e.x-camera.x,dy=e.y-camera.y,dz=e.z-camera.z,d2=dx*dx+dy*dy+dz*dz;
+      const scale=Number.isFinite(e.scale)&&e.scale>0&&e.scale<=16?e.scale:1;
+      if(d2>60*60||dx*fwd[0]+dy*fwd[1]+dz*fwd[2]<-m.radius*scale)continue;
+      candidates.push({e,m,d2,scale});
+    }
+    if(!candidates.length)return {draws:0,triangles:0};
+    candidates.sort((a,b)=>a.d2-b.d2);
+    gl.useProgram(this.entityProg);const u=this.entityLoc;
+    gl.uniformMatrix4fv(u.uViewProj,false,common.viewProj);gl.uniform3f(u.uCam,...common.eye);
+    gl.uniform3f(u.uFogColor,...common.fogColor);gl.uniform1f(u.uFogNear,common.fogNear);gl.uniform1f(u.uFogFar,common.fogFar);
+    gl.uniform1i(u.uTexture,0);
+    let draws=0,triangles=0;
+    for(const {e,m,scale} of candidates.slice(0,128)){
+      gl.uniform3f(u.uOffset,e.x-originX,e.y,e.z-originZ);
+      gl.uniform2f(u.uYaw,...actorYaw(e.yaw));gl.uniform1f(u.uScale,scale);
+      gl.bindTexture(gl.TEXTURE_2D,m.tex);gl.bindVertexArray(m.vao);
+      gl.drawArrays(gl.TRIANGLES,0,m.count);draws++;triangles+=m.count/3;
+    }
+    gl.bindTexture(gl.TEXTURE_2D,this.atlasTex);
+    return {draws,triangles};
+  }
+
   setLodTile(tile, colors) {
     const gl=this.gl, key=tile.tx+','+tile.tz;
     const mesh=buildLodMesh(tile,colors),veg=buildLodVegetation(tile,colors);
@@ -795,7 +888,7 @@ export class Renderer {
         last.lodRadius===lodRadius && last.nearRadius===nearRadius && last.nearFar===nearFar && last.lodVersion===this.lodVersion && last.lodVegetation===lodVegetation && last.lodSkirts===lodSkirts && last.lodAdaptive===lodAdaptive && last.lodWorldSides===lodWorldSides &&
         last.fc0 === fogColor[0] && last.fc1 === fogColor[1] && last.fc2 === fogColor[2] &&
         last.w === width && last.h === height && last.res === this.resScale &&
-        last.vis === this._visVersion && last.atlas === this._atlasVersion) {
+        last.vis === this._visVersion && last.atlas === this._atlasVersion && last.entities===opts.entities && last.entityVersion===this.entityVersion) {
       return this._lastInfo;
     }
     const submitStart = performance.now();
@@ -1015,6 +1108,7 @@ export class Renderer {
       }
     }
 
+    const entityInfo=this.drawEntityModels(opts.entities,camera,common,originX,originZ,fwd);
     // cielo al final del pase opaco: con test de profundidad solo rellena los
     // píxeles sin geometría, ahorrando el fill-rate de un pase a pantalla completa
     gl.depthMask(false);
@@ -1076,13 +1170,13 @@ export class Renderer {
     gl.enable(gl.CULL_FACE);
     gl.bindVertexArray(null);
     const info = { visible: visible.length, total: this.chunks.size,
-      drawCalls: drawCalls + lodDraws + 1, submittedQuads, lodDraws, lodTriangles, lodSkirtTriangles, lodVegetationTriangles, lodFarTrees, lodWorldSideTriangles, cpuSubmitMs: performance.now() - submitStart };
+      drawCalls: drawCalls + lodDraws + entityInfo.draws + 1, entityDraws:entityInfo.draws, entityTriangles:entityInfo.triangles, submittedQuads, lodDraws, lodTriangles, lodSkirtTriangles, lodVegetationTriangles, lodFarTrees, lodWorldSideTriangles, cpuSubmitMs: performance.now() - submitStart };
     this._lastDraw = {
       x: camera.x, y: camera.y, z: camera.z, yaw: camera.yaw, pitch: camera.pitch,
       fov, far, fog: fogOn, max: maxChunks, sectionCull, lodRadius,nearRadius,nearFar,lodVersion:this.lodVersion,lodVegetation,lodSkirts,lodAdaptive,lodWorldSides,
       fc0: fogColor[0], fc1: fogColor[1], fc2: fogColor[2],
       w: width, h: height, res: this.resScale,
-      vis: this._visVersion, atlas: this._atlasVersion,
+      vis: this._visVersion, atlas: this._atlasVersion, entities:opts.entities, entityVersion:this.entityVersion,
     };
     this._lastInfo = info;
     return info;
