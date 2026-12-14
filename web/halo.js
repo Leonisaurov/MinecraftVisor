@@ -25,7 +25,7 @@ export function makeHalo(ch) {
       codes[base+46+z-1]=ch.codes[src+z*16+15];
     }
   }
-  return {perimeter:true,offsets,codes,full:ch.full,cover:ch.cover,cat:ch.cat,shapes:ch.shapes,keys:ch.keys,liquidHeights:ch.liquidHeights};
+  return {perimeter:true,offsets,codes,full:ch.full,cover:ch.cover,cat:ch.cat,shapes:ch.shapes,keys:ch.keys,liquidHeights:ch.liquidHeights,emission:ch.emission};
 }
 export function haloAt(h,x,y,z){
   if(x<0||x>15||z<0||z>15||y<0||y>=h.offsets.length*16) return 0;

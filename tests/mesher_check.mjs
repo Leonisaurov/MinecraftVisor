@@ -698,6 +698,33 @@ ok(burst.remesh&&burst.solid.quads===4,'coalesced remesh removes both internal f
 await new Promise(r=>setTimeout(r,220));
 ok(!inbox.some(m=>m.key==='0:110,0'&&m.remesh),'no redundant center repair after burst');
 send({type:'clear',gen:7});
+// Execute the actual worker with experimental light enabled in a sealed room.
+const room=[];
+for(let x=0;x<16;x++)for(let z=0;z<16;z++){
+  room.push([x,0,z,1],[x,7,z,1]);
+  if(x===0||x===15||z===0||z===15)for(let y=1;y<7;y++)room.push([x,y,z,1]);
+}
+room.push([3,1,3,2]);
+chunkPayload={sections:[section(0,[B('air'),B('stone'),B('torch')],room)]};
+send({type:'load',cx:120,cz:0,dim:0,key:'0:120,0',gen:7,requestId:501});
+const unlitRoom=await nextMsg();
+send({type:'clear',gen:8});
+send({type:'load',cx:120,cz:0,dim:0,key:'0:120,0',gen:8,requestId:502,lighting:true});
+const litRoom=await nextMsg();
+function floorShade(mesh,x,z){
+  const v=new Uint32Array(mesh.solid.vertices);
+  for(let i=0;i<v.length;i+=12){
+    const q=[0,3,6,9].map(k=>v[i+k]);
+    if(!q.every(p=>((p>>>18)&8191)===1040))continue;
+    const xs=q.map(p=>((p&511)-16)/16),zs=q.map(p=>(((p>>>9)&511)-16)/16);
+    if(x>Math.min(...xs)&&x<Math.max(...xs)&&z>Math.min(...zs)&&z<Math.max(...zs))return (v[i+1]>>>20)&255;
+  }
+  return -1;
+}
+const nearShade=floorShade(litRoom,4.5,3.5),farShade=floorShade(litRoom,13.5,13.5);
+ok(nearShade>farShade&&farShade>=0,'torch produces attenuation on actual floor geometry');
+ok(floorShade(unlitRoom,13.5,13.5)>farShade,'roof shadows darken actual mesh');
+send({type:'clear',gen:9});
 
 // ---------------------------------------------------------------- resultado
 if (fails.length) {

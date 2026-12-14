@@ -3,6 +3,7 @@ import { loadTextureAssets, appearance, voxelShape, variantKey, blockGeometry } 
 import { sectionLinks } from './visibility.js';
 import { decodeBinaryChunk } from './chunk_binary.js';
 import { makeHalo, haloAt } from './halo.js';
+import { blockEmission, buildLightField, lightMultiplier, lightShade } from './lighting.js';
 
 const Y_MIN = -64;
 const Y_MAX = 319;
@@ -49,7 +50,7 @@ function flushDirty() {
   if(key===undefined) {dirtySince=0;return;}
   dirty.delete(key);
   const req=active.get(key), ch=chunks.get(key);
-  if(req?.meshed && ch && current(key,req)) meshChunk(ch,req.gen,req.id,true);
+  if(req?.meshed && ch && current(key,req)) meshChunk(ch,req.gen,req.id,true,req.lighting);
   if(dirty.size) dirtyTimer=setTimeout(flushDirty,0);
   else dirtySince=0;
 }
@@ -512,6 +513,7 @@ function decodeChunk(msg) {
   const keys = ['air'];
   const shapes = [null];
   const axes = [0];
+  const emission = [0];
   const liquidHeights = [16]; // fixed-point sixteenths; state-less procedural water remains full
   const full = [0]; // 1 = cubo opaco completo (para el grafo de visibilidad)
   const cover = [0]; // máscara de caras tapadas por completo
@@ -537,8 +539,9 @@ function decodeChunk(msg) {
         const orient = axisOf(nm, palette[i].states);
         const depth = /^(minecraft:)?(water|flowing_water|lava|flowing_lava|bubble_column)$/.test(nm)
           ? stateNum(palette[i].states || {},'liquid_depth','minecraft:liquid_depth') : -1;
+        const emitted=blockEmission(nm,palette[i].states);
         const cacheKey = nm + '#' + (shape ? shape.key : '') + '#' + orient +
-          '#' + variantKey(nm, palette[i].states) + '#' + depth;
+          '#' + variantKey(nm, palette[i].states) + '#' + depth + '#' + emitted;
         let idx = nameIndex.get(cacheKey);
         if (idx === undefined) {
           idx = names.length;
@@ -548,6 +551,7 @@ function decodeChunk(msg) {
           nameIndex.set(cacheKey, idx);
           shapes[idx] = shape;
           axes[idx] = orient;
+          emission[idx]=emitted;
           liquidHeights[idx] = depth >= 0 && depth < 8 ? Math.max(1,Math.round((8-depth)*16/9)) : 16;
           const info = appearance(nm, palette[i].states);
           infos[idx] = info;
@@ -617,7 +621,7 @@ function decodeChunk(msg) {
       tintPacked[i * 3 + f] = r | (g << 8) | (b << 16);
     }
   }
-  return { cx: msg.cx, cz: msg.cz, dim: msg.dim | 0, names, keys, codes, occupied, overlays, tiles, tints, tintPacked, shapes, axes, full, cover, cat, cut, liquidHeights };
+  return { cx: msg.cx, cz: msg.cz, dim: msg.dim | 0, names, keys, codes, occupied, overlays, tiles, tints, tintPacked, shapes, axes, full, cover, cat, cut, liquidHeights, emission };
 }
 
 function chunkKey(dim, cx, cz) { return dim + ':' + cx + ',' + cz; }
@@ -638,7 +642,7 @@ function makeReadCtx(ch) {
   }
   // Palettes belong to their chunk. Translate neighbor codes into a temporary
   // context namespace; keep the compact 16-bit on-disk/cache representation.
-  const fields = ['full', 'cover', 'cat', 'shapes', 'keys', 'liquidHeights'];
+  const fields = ['full', 'cover', 'cat', 'shapes', 'keys', 'liquidHeights','emission'];
   const meta = Object.fromEntries(fields.map(f => [f, Array.from(ch[f])]));
   const offsets = nbr.map(t => {
     if (!t || t === ch) return 0;
@@ -850,6 +854,7 @@ function emitGreedy(solid, cutouts, f, slice, ta0, tb0, ea, eb, keyA, keyB, base
   const tb = TANGENTS[axis][1];
   const tile = keyA & 4095;
   const aoPacked = (keyA >> 12) & 255;
+  const level=(keyA>>>21)&15;
   const mesh = ((keyA >> 20) & 1) ? cutouts : solid;
   const color = keyB;
   const uRep = axis === 0 ? eb : ea;
@@ -866,7 +871,7 @@ function emitGreedy(solid, cutouts, f, slice, ta0, tb0, ea, eb, keyA, keyB, base
     p[tb] = tb0 + (o2 ? eb : 0);
     const ao = (aoPacked >> (c * 2)) & 3;
     mesh.vertexP(p[0] * 16, (baseY + p[1] + 64) * 16, p[2] * 16,
-      tile | FACE_UV[f * 4 + c] | (FACE_SHADE[f * 4 + ao] << 20) |
+      tile | FACE_UV[f * 4 + c] | (lightShade(FACE_SHADE[f * 4 + ao],level) << 20) |
       ((uRep - 1) << 28), color | ((vRep - 1) << 24));
   }
 }
@@ -980,7 +985,8 @@ function recordCube(ctx, x, y, z, idx, group, orient, baseY) {
     const ca = ta === 0 ? x : ta === 1 ? ly : z;
     const cb = tb === 0 ? x : tb === 1 ? ly : z;
     const gi = f * 4096 + slice * 256 + ca * 16 + cb;
-    G_A[gi] = 0x80000000 | (tiles[idx * 3 + kind] & 4095) | (aoPacked << 12) | (cut << 20);
+    const level=ctx.lightAt?Math.max(ctx.emission[idx]||0,ctx.lightAt(x+nx,y+ny,z+nz)):15;
+    G_A[gi] = 0x80000000 | (tiles[idx * 3 + kind] & 4095) | (aoPacked << 12) | (cut << 20) | (level<<21);
     G_B[gi] = tintPacked[idx * 3 + kind];
     G_WRITTEN[gWritten++] = gi;
   }
@@ -2179,7 +2185,7 @@ function emitRequested(ch, request) {
   if(!current(key,request)) return;
   request.meshed=true;
   dirty.delete(key);
-  meshChunk(ch,request.gen,request.id);
+  meshChunk(ch,request.gen,request.id,false,request.lighting);
 }
 
 function meshOrWait(ch, request, waitMask) {
@@ -2240,13 +2246,22 @@ function emitCross(ctx, mesh, x, y, z, idx, shape) {
   }
 }
 
-function meshChunk(ch, genId, requestId, remesh=false) {
+function shadeRange(mesh,first,level){
+  if(level===15)return;
+  const m=lightMultiplier(level);
+  for(let i=first*3+1;i<mesh.nv*3;i+=3){
+    const packed=mesh.verts[i],shade=(packed>>>20)&255;
+    mesh.verts[i]=(packed&~(255<<20))|(Math.round(shade*m)<<20);
+  }
+}
+function meshChunk(ch, genId, requestId, remesh=false, lighting=false) {
   // buffers reutilizados entre chunks: mallar ya no reserva ~1 MB por chunk,
   // solo la copia exacta que se transfiere al hilo principal
   const solid = POOL_SOLID; solid.nv = 0;
   const cutouts = POOL_CUT; cutouts.nv = 0;
   const liquid = POOL_LIQUID; liquid.nv = 0;
   const ctx = makeReadCtx(ch);
+  if(lighting)ctx.lightAt=buildLightField(ctx,ch.dim===0,Y_MIN,Y_MAX).at;
   // quads por sección y por buffer: permite dibujar solo lo visible
   // u32: una sección llena de piezas (vallas, muros) puede pasar de 65535 quads
   const secO = new Uint32Array(SECTIONS);
@@ -2287,12 +2302,19 @@ function meshChunk(ch, genId, requestId, remesh=false) {
       const y = baseY + (pos >> 8);
       const shape = ch.shapes[idx];
       const orient = ch.axes[idx];
+      const level=ctx.lightAt?Math.max(ctx.emission[idx]||0,ctx.lightAt(x,y,z)):15;
       if (group === G_CROSS) {
+        const before=cutouts.nv;
         emitCross(ctx, cutouts, x, y, z, idx, shape);
+        shadeRange(cutouts,before,level);
       } else if (group === G_WATER || group === G_LAVA) {
+        const before=liquid.nv;
         emitCube(ctx, liquid, x, y, z, idx, group, orient);
+        shadeRange(liquid,before,level);
       } else if (shape) {
-        emitShape(ctx, ch.cut[idx] ? cutouts : solid, x, y, z, idx, group, shape);
+        const mesh=ch.cut[idx]?cutouts:solid,before=mesh.nv;
+        emitShape(ctx,mesh,x,y,z,idx,group,shape);
+        shadeRange(mesh,before,level);
       } else {
         recordCube(ctx, x, y, z, idx, group, orient, baseY);
       }
@@ -2303,6 +2325,7 @@ function meshChunk(ch, genId, requestId, remesh=false) {
         if (!code) continue;
         const idx = code & 4095, group = code >>> 12;
         const shape = ch.shapes[ch.codes[base + pos] & 4095];
+        const before=liquid.nv;
         if ((group === G_WATER || group === G_LAVA) &&
             (shape?.k === 'slab_bottom' || shape?.k === 'slab_top')) {
           emitSlabLiquid(ctx, liquid, pos & 15, baseY + (pos >> 8), (pos >> 4) & 15, idx, group, shape);
@@ -2310,6 +2333,7 @@ function meshChunk(ch, genId, requestId, remesh=false) {
             (shape?.k==='stairs_bottom'||shape?.k==='stairs_top')) {
           emitStairLiquid(ctx,liquid,pos&15,baseY+(pos>>8),(pos>>4)&15,idx,group,shape);
         } else unsupportedLayers++;
+        if(ctx.lightAt)shadeRange(liquid,before,Math.max(ctx.emission[idx]||0,ctx.lightAt(pos&15,baseY+(pos>>8),(pos>>4)&15)));
       }
     }
     greedySection(solid, cutouts, baseY);
@@ -2416,7 +2440,7 @@ self.onmessage = (event) => {
     if(msg.gen>gen) clearRequests(msg.gen);
     const key=msg.key || chunkKey(msg.dim|0,msg.cx,msg.cz);
     if(active.has(key)) removeRequest(key,active.get(key));
-    const request={id:msg.requestId,gen:msg.gen,controller:new AbortController(),meshed:false};
+    const request={id:msg.requestId,gen:msg.gen,controller:new AbortController(),meshed:false,lighting:msg.lighting===true};
     active.set(key,request);
     handleLoad(msg,request).catch(err=>{
       if(!current(key,request)) return;

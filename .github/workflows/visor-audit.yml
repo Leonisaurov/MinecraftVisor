@@ -26,6 +26,7 @@ jobs:
           node tests/chunk_binary_check.mjs
           node tests/halo_check.mjs
           node tests/lod_check.mjs
+          node tests/lighting_check.mjs
       - name: Archive exact source revision
         run: git archive --format=zip --output=visor-source.zip HEAD
       - uses: actions/upload-artifact@v4
@@ -239,6 +240,17 @@ jobs:
               assert not errors, errors
               browser.close()
           PY
+      - name: Render light reconstruction fixture
+        shell: bash
+        run: |
+          PYTHONPATH=. python tests/light_fixture.py >evidence/light-server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..100}; do
+            if curl -fsS http://127.0.0.1:8767/api/status >evidence/light-status.json; then break; fi
+            sleep .2
+          done
+          PYTHONPATH=. python tests/light_browser.py evidence
       - uses: actions/upload-artifact@v4
         if: always()
         with:

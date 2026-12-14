@@ -35,6 +35,7 @@ const state = {
   entities: [],
   showEntities: true,
   fog: true,
+  lighting: false, // experimental local light reconstruction
   running: false,
   lastT: 0,
   lastDrewT: 0,
@@ -564,7 +565,7 @@ function fetchChunk(cx, cz, key, gen) {
   state.requests.set(key, request);
   state.inflight++;
   worker.postMessage({
-    type: 'load', cx, cz, dim: state.dim, key, gen, requestId: request.id, waitMask: waitMaskOf(cx, cz), shareHalo: neighborWorkers(cx,cz,worker).size>0,
+    type: 'load', cx, cz, dim: state.dim, key, gen, requestId: request.id, waitMask: waitMaskOf(cx, cz), shareHalo: neighborWorkers(cx,cz,worker).size>0, lighting:state.lighting,
   });
 }
 
@@ -631,7 +632,7 @@ function saveSettings() {
       sens: state.sens, speed: state.speed, radius: state.radius,
       sprintMult: state.sprintMult,
       invertY: state.invertY, showEntities: state.showEntities,
-      fog: state.fog, smooth: state.smooth, lodRadius:state.lodRadius,
+      fog: state.fog, smooth: state.smooth, lodRadius:state.lodRadius, lighting:state.lighting,
     }));
   } catch { /* almacenamiento no disponible (modo privado) */ }
 }
@@ -650,6 +651,7 @@ function loadSettings() {
     if (typeof s.invertY === 'boolean') state.invertY = s.invertY;
     if (typeof s.showEntities === 'boolean') state.showEntities = s.showEntities;
     if ([0,16,24,32].includes(s.lodRadius)) state.lodRadius=s.lodRadius;
+    if (typeof s.lighting === 'boolean') state.lighting=s.lighting;
     if (typeof s.fog === 'boolean') state.fog = s.fog;
     if (typeof s.smooth === 'boolean') state.smooth = s.smooth;
   } catch { /* json inválido: se usan los valores por defecto */ }
@@ -962,6 +964,7 @@ function syncSettingsUI() {
   $('invert-y').checked = state.invertY;
   $('show-entities').checked = state.showEntities;
   $('show-fog').checked = state.fog;
+  $('world-lighting').checked=state.lighting;
 }
 
 function resetSettings() {
@@ -974,6 +977,7 @@ function resetSettings() {
   state.smooth = true;
   state.showEntities = true;
   state.fog = true;
+  if(state.lighting){state.lighting=false;resetChunks();}
   state.maxChunks = maxChunksForRadius(state.radius);
   state.scanT = 0;
   saveSettings();
@@ -1204,6 +1208,7 @@ function bindViewerUI() {
     a.href = url;
     a.click();
   });
+  $('world-lighting').addEventListener('change',e=>{state.lighting=e.target.checked;saveSettings();resetChunks();});
   $('show-fog').addEventListener('change', (e) => { state.fog = e.target.checked; saveSettings(); });
   $('btn-reset-settings').addEventListener('click', resetSettings);
 
