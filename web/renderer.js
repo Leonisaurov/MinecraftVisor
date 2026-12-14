@@ -237,6 +237,7 @@ export class Renderer {
     this.maxDpr = coarse ? 1.25 : 1.5;
     this.resScale = coarse ? 0.9 : 1;
     this.chunks = new Map();
+    this.emptyChunks = new Map();
     this.grid = new Map(); // clave de chunk -> entry (para el BFS de oclusión)
     this._visVersion = 0;
     this._visCache = { key: null, visited: null };
@@ -454,24 +455,24 @@ export class Renderer {
   static VIS_THROTTLE = 180;
   static MAX_RUNS = 4;
 
-  setChunk(key, cx, cz, solid, liquid, minY = -64, maxY = 320, sec = null, secCut = null) {
+  setChunk(key, cx, cz, solid, liquid, minY = -64, maxY = 320, sec = null, secCut = null, links = null) {
     this.removeChunk(key);
-    if ((!solid || !solid.quads) && (!liquid || !liquid.quads)) return;
     const entry = {
       cx, cz, minY, maxY, solid: null, liquid: null,
       sec: sec ? new Uint8Array(sec) : null,
       secCut: secCut ? new Uint32Array(secCut) : null,
+      links: links ? new Uint8Array(links) : null,
       mask: 0xFFFFFF,
     };
     if (solid && solid.quads) entry.solid = this._uploadMesh(solid);
     if (liquid && liquid.quads) entry.liquid = this._uploadMesh(liquid);
-    this.chunks.set(key, entry);
+    (entry.solid || entry.liquid ? this.chunks : this.emptyChunks).set(key, entry);
     this.grid.set(Renderer.chunkKey(cx, cz), entry);
     this._visVersion++;
   }
 
   removeChunk(key) {
-    const entry = this.chunks.get(key);
+    const entry = this.chunks.get(key) || this.emptyChunks.get(key);
     if (!entry) return;
     const gl = this.gl;
     for (const mesh of [entry.solid, entry.liquid]) {
@@ -480,12 +481,13 @@ export class Renderer {
       gl.deleteBuffer(mesh.vbo);
     }
     this.chunks.delete(key);
+    this.emptyChunks.delete(key);
     this.grid.delete(Renderer.chunkKey(entry.cx, entry.cz));
     this._visVersion++;
   }
 
   clear() {
-    for (const key of [...this.chunks.keys()]) this.removeChunk(key);
+    for (const key of [...this.chunks.keys(), ...this.emptyChunks.keys()]) this.removeChunk(key);
   }
 
   // BFS sobre el grafo de secciones (estilo Sodium): una sección es alcanzable
@@ -497,12 +499,13 @@ export class Renderer {
     const sy0 = Math.max(0, Math.min(23, Math.floor(eye[1] / 16) + 4));
     const R = Math.ceil(far / 16) + 2;
     const start = this.grid.get(Renderer.chunkKey(cx0, cz0));
-    if (!start || !start.sec) return null; // sin datos: no culling (conservador)
+    if (!start || !start.sec) { this._visRetryAt = 0; return null; } // sin datos: no culling (conservador)
     // cámara incrustada en un bloque opaco: el mesher culla las caras internas
     // y se vería el exterior a través de la roca; mejor desactivar la oclusión
-    if (start.sec[sy0] & 64) return null;
+    if (start.sec[sy0] & 64) { this._visRetryAt = 0; return null; }
     const camKey = `${cx0},${cz0},${sy0},${R}`;
     if (this._visCache.key === camKey + ':' + this._visVersion) {
+      this._visRetryAt = 0;
       return this._visCache.visited;
     }
     // Mientras llegan chunks nuevos el BFS se recalcula como mucho cada
@@ -510,24 +513,28 @@ export class Renderer {
     const now = performance.now();
     if (this._visCamKey === camKey && this._visCache.visited &&
         now - this._visLast < Renderer.VIS_THROTTLE) {
-      return this._visCache.visited;
+      this._visRetryAt = this._visLast + Renderer.VIS_THROTTLE;
+      return null;
     }
+    this._visRetryAt = 0;
 
     const visited = new Map(); // clave de chunk -> máscara de 24 secciones
-    const queued = new Set(); // clave*24+sy ya pendientes de expandir
+    const queued = new Map(); // section -> ingress faces already expanded
     const queue = [];
     const mark = (cx, cz, sy) => {
       const key = Renderer.chunkKey(cx, cz);
       const mask = visited.get(key) || 0;
       visited.set(key, mask | (1 << sy));
     };
-    const push = (cx, cz, sy) => {
+    const push = (cx, cz, sy, ingress) => {
       const key = Renderer.chunkKey(cx, cz);
       const qk = `${key},${sy}`;
-      if (queued.has(qk)) return;
-      queued.add(qk);
+      const old = queued.get(qk) || 0;
+      const fresh = ingress & ~old;
+      if (!fresh) return;
+      queued.set(qk, old | fresh);
       mark(cx, cz, sy);
-      queue.push(cx, cz, sy);
+      queue.push(cx, cz, sy, fresh);
     };
     const openOf = (cx, cz, sy) => {
       const entry = this.grid.get(Renderer.chunkKey(cx, cz));
@@ -537,19 +544,17 @@ export class Renderer {
       return entry.sec ? ~entry.sec[sy] & 63 : 63;
     };
 
-    push(cx0, cz0, sy0);
-    // si la cámara está incrustada en una sección opaca, las vecinas inmediatas
-    // siguen siendo visibles: arranque conservador
-    for (let d = 0; d < 6; d++) {
-      const o = d * 5;
-      const ny = sy0 + DIRS_FLAT[o + 2];
-      if (ny < 0 || ny > 23) continue;
-      push(cx0 + DIRS_FLAT[o], cz0 + DIRS_FLAT[o + 1], ny);
-    }
-
+    push(cx0, cz0, sy0, 63);
     while (queue.length) {
-      const sy = queue.pop(), cz = queue.pop(), cx = queue.pop();
-      const open = openOf(cx, cz, sy) | (sy === sy0 && cx === cx0 && cz === cz0 ? 63 : 0);
+      const ingress = queue.pop(), sy = queue.pop(), cz = queue.pop(), cx = queue.pop();
+      const cameraSection = sy === sy0 && cx === cx0 && cz === cz0;
+      const entryHere = this.grid.get(Renderer.chunkKey(cx, cz));
+      let open = cameraSection ? 63 : openOf(cx, cz, sy);
+      if (!cameraSection && entryHere?.links) {
+        let exits = 0;
+        for (let i = 0; i < 6; i++) if (ingress & (1 << i)) exits |= entryHere.links[sy * 6 + i];
+        open &= exits;
+      }
       for (let d = 0; d < 6; d++) {
         const o = d * 5;
         if (!(open & (1 << DIRS_FLAT[o + 3]))) continue;
@@ -561,7 +566,7 @@ export class Renderer {
         if (!entry) continue;
         const opaque = entry.sec && (entry.sec[ny] & 64);
         if (!opaque && (openOf(nx, nz, ny) & (1 << DIRS_FLAT[o + 4]))) {
-          push(nx, nz, ny); // visible y atravesable
+          push(nx, nz, ny, 1 << DIRS_FLAT[o + 4]); // visible y atravesable
         } else {
           mark(nx, nz, ny); // visible pero sin propagar (muro opaco)
         }
@@ -577,7 +582,7 @@ export class Renderer {
 
   // ¿Es visible la sección (x,y,z) según el último BFS de oclusión?
   sectionVisible(x, y, z) {
-    const visited = this._visCache.visited;
+    const visited = this._activeVisibility;
     if (!visited) return true;
     const sy = Math.max(0, Math.min(23, Math.floor(y / 16) + 4));
     const mask = visited.get(Renderer.chunkKey(Math.floor(x / 16), Math.floor(z / 16)));
@@ -595,7 +600,7 @@ export class Renderer {
     // Repintar cuando nada cambió gasta GPU y batería sin aportar un píxel:
     // se reutiliza el último frame si cámara, tamaño, ajustes y chunks siguen igual.
     const last = this._lastDraw;
-    if (!opts.force && last &&
+    if (!opts.force && last && (!this._visRetryAt || performance.now() < this._visRetryAt) &&
         last.x === camera.x && last.y === camera.y && last.z === camera.z &&
         last.yaw === camera.yaw && last.pitch === camera.pitch &&
         last.fov === fov && last.far === far && last.fog === fogOn &&
@@ -607,8 +612,11 @@ export class Renderer {
     }
     const fwd = forwardVector(camera.yaw, camera.pitch);
     const eye = [camera.x, camera.y, camera.z];
-    const view = lookAt(this._view, eye,
-      [eye[0] + fwd[0], eye[1] + fwd[1], eye[2] + fwd[2]], [0, 1, 0]);
+    const originX = Math.floor(eye[0] / 16) * 16;
+    const originZ = Math.floor(eye[2] / 16) * 16;
+    const localEye = [eye[0] - originX, eye[1], eye[2] - originZ];
+    const view = lookAt(this._view, localEye,
+      [localEye[0] + fwd[0], localEye[1] + fwd[1], localEye[2] + fwd[2]], [0, 1, 0]);
     const proj = perspective(this._proj, fov * Math.PI / 180,
       width / height, 0.08, far * 1.6);
     const viewProj = mul(this._viewProj, proj, view);
@@ -619,7 +627,7 @@ export class Renderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
     const common = {
-      viewProj, eye, fogColor, far,
+      viewProj, eye: localEye, fogColor, far,
       fogNear: fogOn ? far * 0.55 : 1e9,
       fogFar: fogOn ? far : 1e9,
     };
@@ -637,6 +645,7 @@ export class Renderer {
     const visible = this._visible;
     visible.length = 0;
     const visited = this._visibility(eye, far);
+    this._activeVisibility = visited;
     const fx = fwd[0], fy = fwd[1], fz = fwd[2];
     const rx = right[0], rz = right[2];
     const ux = up[0], uy = up[1], uz = up[2];
@@ -680,14 +689,14 @@ export class Renderer {
       const maxQuads = mesh.quads - mesh.cutout;
       if (!maxQuads) continue;
       if (!mesh.secQuads || entry.mask === 0xFFFFFF) {
-        gl.uniform3f(this.loc.offset, entry.cx * 16, 0, entry.cz * 16);
+        gl.uniform3f(this.loc.offset, entry.cx * 16 - originX, 0, entry.cz * 16 - originZ);
         gl.bindVertexArray(mesh.vao);
         gl.drawElements(gl.TRIANGLES, maxQuads * 6, mesh.type, 0);
         continue;
       }
       const runs = sectionRuns(mesh.secQuads, entry.mask);
       if (!runs) continue;
-      gl.uniform3f(this.loc.offset, entry.cx * 16, 0, entry.cz * 16);
+      gl.uniform3f(this.loc.offset, entry.cx * 16 - originX, 0, entry.cz * 16 - originZ);
       gl.bindVertexArray(mesh.vao);
       if (runs > Renderer.MAX_RUNS) {
         gl.drawElements(gl.TRIANGLES, maxQuads * 6, mesh.type, 0);
@@ -711,14 +720,14 @@ export class Renderer {
       const base = mesh.quads - mesh.cutout;
       if (!entry.secCut || entry.mask === 0xFFFFFF) {
         const size = mesh.type === gl.UNSIGNED_SHORT ? 2 : 4;
-        gl.uniform3f(this.cutLoc.offset, entry.cx * 16, 0, entry.cz * 16);
+        gl.uniform3f(this.cutLoc.offset, entry.cx * 16 - originX, 0, entry.cz * 16 - originZ);
         gl.bindVertexArray(mesh.vao);
         gl.drawElements(gl.TRIANGLES, mesh.cutout * 6, mesh.type, base * 6 * size);
         continue;
       }
       const runs = sectionRuns(entry.secCut, entry.mask);
       if (!runs) continue;
-      gl.uniform3f(this.cutLoc.offset, entry.cx * 16, 0, entry.cz * 16);
+      gl.uniform3f(this.cutLoc.offset, entry.cx * 16 - originX, 0, entry.cz * 16 - originZ);
       gl.bindVertexArray(mesh.vao);
       const size = mesh.type === gl.UNSIGNED_SHORT ? 2 : 4;
       if (runs > Renderer.MAX_RUNS) {
@@ -768,14 +777,14 @@ export class Renderer {
       const mesh = entry.liquid;
       if (!mesh) continue;
       if (!mesh.secQuads || entry.mask === 0xFFFFFF) {
-        gl.uniform3f(this.loc.offset, entry.cx * 16, 0, entry.cz * 16);
+        gl.uniform3f(this.loc.offset, entry.cx * 16 - originX, 0, entry.cz * 16 - originZ);
         gl.bindVertexArray(mesh.vao);
         gl.drawElements(gl.TRIANGLES, mesh.quads * 6, mesh.type, 0);
         continue;
       }
       const runs = sectionRuns(mesh.secQuads, entry.mask);
       if (!runs) continue;
-      gl.uniform3f(this.loc.offset, entry.cx * 16, 0, entry.cz * 16);
+      gl.uniform3f(this.loc.offset, entry.cx * 16 - originX, 0, entry.cz * 16 - originZ);
       gl.bindVertexArray(mesh.vao);
       if (runs > Renderer.MAX_RUNS) {
         gl.drawElements(gl.TRIANGLES, mesh.quads * 6, mesh.type, 0);

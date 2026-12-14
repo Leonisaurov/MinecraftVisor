@@ -1,5 +1,6 @@
 // Worker de meshing: convierte subchunks Bedrock en mallas de vértices.
 import { loadTextureAssets, appearance, voxelShape, variantKey, blockGeometry } from './textures.js';
+import { sectionLinks } from './visibility.js';
 
 const Y_MIN = -64;
 const Y_MAX = 319;
@@ -2090,6 +2091,7 @@ function meshChunk(ch, genId) {
   // bit 6 = sección completamente opaca. Las secciones vacías quedan a 0
   // (todo transitable).
   const sec = new Uint8Array(SECTIONS);
+  const links = new Uint8Array(SECTIONS * 6).fill(63);
   for (let s = 0; s < SECTIONS; s++) {
     if (!ch.occupied[s]) continue;
     if (s < minSec) minSec = s;
@@ -2098,7 +2100,7 @@ function meshChunk(ch, genId) {
     const baseY = (s - 4) * 16;
     const base = s * 4096;
     let flags = 63;
-    let solidSec = 1;
+    let solidSec = 1, anyOpaque = false;
     for (let pos = 0; pos < 4096; pos++) {
       const code = ch.codes[base + pos];
       if (!code || !ch.full[code & 0xFFF]) {
@@ -2110,7 +2112,7 @@ function meshChunk(ch, genId) {
         if (y === 15) flags &= ~8;
         if (z === 0) flags &= ~16;
         if (z === 15) flags &= ~32;
-      }
+      } else anyOpaque = true;
       if (!code) continue;
       const idx = code & 0xFFF;
       const group = code >>> 12;
@@ -2137,6 +2139,7 @@ function meshChunk(ch, genId) {
     }
     gWritten = 0;
     sec[s] = flags | (solidSec ? 64 : 0);
+    if (anyOpaque) sectionLinks(ch.codes, base, ch.full, flags, links, s * 6);
     secO[s] = (solid.nv - q0) >> 2;
     secC[s] = (cutouts.nv - q1) >> 2;
     secL[s] = (liquid.nv - q2) >> 2;
@@ -2149,13 +2152,14 @@ function meshChunk(ch, genId) {
     minY: maxSec < 0 ? Y_MIN : (minSec - 4) * 16,
     maxY: maxSec < 0 ? Y_MAX + 1 : (maxSec - 4) * 16 + 16,
     sec: sec.buffer,
+    links: links.buffer,
     secO: secO.buffer,
     secC: secC.buffer,
     secL: secL.buffer,
     solid: { vertices: s.vertices.buffer, quads: s.quads, cutout: s.cutout, it: s.it },
     liquid: { vertices: l.vertices.buffer, quads: l.quads, it: l.it },
   }, [s.vertices.buffer, l.vertices.buffer, sec.buffer,
-    secO.buffer, secC.buffer, secL.buffer]);
+    secO.buffer, secC.buffer, secL.buffer, links.buffer]);
 }
 
 let gen = 0;

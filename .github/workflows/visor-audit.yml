@@ -22,6 +22,7 @@ jobs:
           node tests/camera_check.mjs
           node tests/mesher_check.mjs
           node tests/renderer_check.mjs
+          node tests/visibility_check.mjs
   browser:
     runs-on: ubuntu-latest
     timeout-minutes: 12

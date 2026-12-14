@@ -17,6 +17,7 @@ const gl = new Proxy({}, {
   get(target, prop) {
     if (prop in CONST) return CONST[prop];
     if (prop === 'drawElements') return (...a) => calls.push(['drawElements', ...a]);
+    if (prop === 'uniform3f' || prop === 'uniformMatrix4fv') return (...a) => calls.push([prop, ...a.map(v => ArrayBuffer.isView(v) ? Array.from(v) : v)]);
     if (prop === 'drawArrays') return (...a) => calls.push(['drawArrays', ...a]);
     if (prop === 'getShaderParameter' || prop === 'getProgramParameter') return () => true;
     if (prop === 'getAttribLocation') return (_p, n) => ({ aPos: 0, aUV: 1, aColor: 2 }[n] ?? -1);
@@ -89,3 +90,37 @@ if (!ok2) {
 console.log('OK renderer: rangos opaco/cutout/líquido, cielo y culling por sección');
 
 if (Renderer.chunkKey(0,65536) === Renderer.chunkKey(1,0)) throw Error('chunk key collision');
+
+// Only the middle section is traversable, with two disconnected openings.
+const r3 = new Renderer(canvas, null);
+const walls = new Uint8Array(24).fill(127); walls[4] = 60;
+const connected = new Uint8Array(144); connected.set([3,3,0,0,0,0],24);
+const split = connected.slice(); split.set([1,2,0,0,0,0],24);
+for (let x=0;x<3;x++) r3.setChunk(`0:${x},0`, x, 0, mesh(1,0), null, 0,16,walls,null,x===1?split:connected);
+const visibleSplit = r3._visibility([8,8,8],100);
+if (visibleSplit.has(Renderer.chunkKey(2,0))) throw Error('occlusion crossed disconnected openings');
+r3.setChunk('0:1,0',1,0,mesh(1,0),null,0,16,walls,null,connected);
+// A changed graph is not allowed to reuse the obsolete mask while throttled.
+if (r3._visibility([8,8,8],100) !== null) throw Error('stale visibility mask');
+r3._visLast = -1000;
+if (!r3._visibility([8,8,8],100).has(Renderer.chunkKey(2,0))) throw Error('connected opening not traversed');
+console.log('OK renderer: ingress-aware occlusion and conservative streaming');
+
+// The actual GPU uniforms must be invariant under a chunk-aligned translation.
+function relativeUniforms(cx, cz) {
+  const rr = new Renderer(canvas,null);
+  rr.setAtlas({width:1280,height:420},{cols:64,tile:16,pad:2,pitch:20,width:1280,height:420});
+  rr.setChunk('terrain',cx,cz,mesh(1,0),null,0,160,new Uint8Array(24));
+  calls.length=0;
+  rr.render({x:cx*16+8.125,y:80.25,z:cz*16+8.0625,yaw:0,pitch:-.3},{far:200,force:true});
+  return calls.filter(c=>['uViewProj','uCam','uOffset'].includes(c[1]));
+}
+if (JSON.stringify(relativeUniforms(0,0)) !== JSON.stringify(relativeUniforms(1500000,-1500000))) throw Error('floating origin changed GPU uniforms');
+console.log('OK renderer: floating origin at ±24 million blocks');
+
+const r4 = new Renderer(canvas,null);
+r4.setChunk('empty',1,0,null,null,-64,320,new Uint8Array(24));
+if (!r4.grid.has(Renderer.chunkKey(1,0)) || r4.chunks.size !== 0) throw Error('empty chunk missing from visibility graph');
+r4.clear();
+if (r4.grid.size || r4.emptyChunks.size) throw Error('empty graph entry leaked');
+console.log('OK renderer: empty chunk graph lifecycle');

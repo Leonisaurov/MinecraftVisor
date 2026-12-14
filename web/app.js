@@ -322,6 +322,7 @@ function onWorkerMessage(msg) {
     state.queued.add(msg.key);
     state.inflight = Math.max(0, state.inflight - 1);
   } else if (msg.type === 'empty') {
+    state.renderer?.setChunk(msg.key, msg.cx, msg.cz, null, null, -64, 320, new Uint8Array(24));
     state.chunks.set(msg.key, { cx: msg.cx, cz: msg.cz, dim: msg.dim, empty: true });
     state.pending.delete(msg.key);
     releaseSlot(msg.key);
@@ -474,7 +475,7 @@ function processUploads() {
     if (msg.gen !== state.gen || !state.pending.has(msg.key)) continue;
     state.renderer.setChunk(msg.key, msg.cx, msg.cz,
       meshData(msg.solid, msg.secO), meshData(msg.liquid, msg.secL),
-      msg.minY, msg.maxY, msg.sec, msg.secC);
+      msg.minY, msg.maxY, msg.sec, msg.secC, msg.links);
     state.chunks.set(msg.key, { cx: msg.cx, cz: msg.cz, dim: msg.dim });
     state.pending.delete(msg.key);
     if (performance.now() - t0 > budget) break;
