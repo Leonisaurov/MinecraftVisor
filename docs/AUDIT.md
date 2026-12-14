@@ -63,3 +63,6 @@ Se conserva mcbe_edit si está disponible y se añade fallback Amulet-LevelDB so
 
 ## Auditoría de mundos guardados
 El corpus de Microsoft abre LevelDB real y usa el render WebGL2. Se amplía el recorrido a todos los chunks indexados y tres cámaras dirigidas a construcciones; se muestran errores de decodificación en el HUD y se conservan alias históricos de materiales observados. El alias de las losas no resuelve todavía todos los subtipos de estado. Las pruebas verifican los resultados, no equivalencia píxel por píxel con Minecraft.
+
+## LOD de mundos guardados (Overworld)
+Se incorpora un LOD de superficies obtenido exclusivamente de chunks indexados de LevelDB. Cada columna conserva la altura superior y el material/estado de su bloque real; las superficies coplanares del mismo estado se fusionan en rectángulos por chunk. No se sintetizan columnas ausentes ni se muestran chunks con errores de lectura. El cliente excluye geometría de detalle completo por rango; no usa faldas inventadas para los mundos guardados. Es una representación de superficie, no conserva cuevas, caras laterales, voladizos, transparencias ni modelos especiales; Nether/End siguen sin LOD. Tests de reconstrucción de cobertura, paletas, huecos, errores y CI sobre el mundo Microsoft. Se mantiene sin cambios el LOD procedural.

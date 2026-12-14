@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {buildLodMesh,lodRuns,LodStream,INDICES_PER_CHUNK,lodIndices,lodMask,lodSkirtRuns,lodCube,buildLodVegetation,lodTreeTier,TREE_STRIDE} from '../web/lod.js';
+import {buildLodMesh,lodRuns,LodStream,INDICES_PER_CHUNK,lodIndices,lodMask,lodSkirtRuns,lodCube,buildLodVegetation,lodTreeTier,TREE_STRIDE,worldLodRuns} from '../web/lod.js';
 const tile=(tx,tz)=>({tx,tz,step:4,size:64,approximate:true,heights:Array.from({length:289},(_,i)=>70+Math.floor(i/17)),materials:Array(256).fill(1),palette:{1:'minecraft:grass_block'}});
 const m=buildLodMesh(tile(0,0),()=>[100,150,60]);
 assert.equal(m.buffer.byteLength,24576);
@@ -40,3 +40,15 @@ requests[2].resolve({ok:true,json:async()=>({tiles:expected})});
 await new Promise(r=>setTimeout(r,0));assert.equal(renderer.lodTiles.size,8);
 stream.reset();assert.equal(stream.pending.size,0);assert.equal(stream.wanted.size,0);
 console.log('OK LOD mesh layout, full-resolution exclusion, bounds, cancellation and priority');
+
+// Saved-world rectangles must not cover unknown cells or overlap full meshes.
+const saved={tx:1,tz:2,kind:'world-surface',size:64,approximate:true,palette:[{name:'minecraft:stone',states:{}}],
+  patches:Array.from({length:16},()=>[])};
+saved.patches[0]=[[0,0,16,16,66,0]];saved.patches[5]=[[2,3,1,1,80,0],[5,6,2,2,81,0]];
+const wm=buildLodMesh(saved,()=>[90,90,90]);
+assert.equal(wm.buffer.byteLength,3*64);assert.equal(wm.chunkMask,33);
+assert.deepEqual(worldLodRuns(wm.ranges,33),[[0,18]]);
+assert.deepEqual(worldLodRuns(wm.ranges,32),[[6,12]]);
+const wv=new DataView(wm.buffer);assert.equal(wv.getFloat32(64,true),18);assert.equal(wv.getFloat32(68,true),80);assert.equal(wv.getFloat32(72,true),19);
+saved.patches[5].push([2,3,1,1,82,0]);assert.throws(()=>buildLodMesh(saved,()=>[]));
+console.log('OK saved-world LOD: sparse rectangles, exact ranges, overlap validation');

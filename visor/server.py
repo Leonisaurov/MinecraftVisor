@@ -305,8 +305,8 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------- chunk
     def _lod(self, query: dict) -> None:
         source = get_source()
-        if not isinstance(source, SeedSource):
-            self._error(409, "LOD solo disponible para semillas procedurales")
+        if not callable(getattr(source, "lod_tile", None)):
+            self._error(409, "LOD no disponible para esta fuente")
             return
         batch = "tiles" in query
         try:
@@ -329,7 +329,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         parts = []
         for tx,tz in coords:
-            key = (source.seed, tx, tz)
+            key = (source, dim, tx, tz)  # never mix two saved worlds with the same seed
             with CACHE_LOCK:
                 payload = LOD_CACHE.get(key)
                 if payload is not None:

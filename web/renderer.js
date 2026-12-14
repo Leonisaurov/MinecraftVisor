@@ -1,5 +1,5 @@
 import { AtlasAnimator } from './atlas_animation.js';
-import { buildLodMesh, lodRuns, lodIndices, lodSkirtRuns, lodMask, lodCube, buildLodVegetation, lodTreeTier, TREE_STRIDE } from './lod.js';
+import { buildLodMesh, lodRuns, lodIndices, lodSkirtRuns, lodMask, lodCube, buildLodVegetation, lodTreeTier, TREE_STRIDE, worldLodRuns } from './lod.js';
 // Renderer WebGL2: mallas de chunks, cielo degradado, niebla y cámara.
 
 function perspective(out, fovy, aspect, near, far) {
@@ -608,7 +608,9 @@ export class Renderer {
     gl.bufferData(gl.ARRAY_BUFFER,mesh.buffer,gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,16,0);
     gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.UNSIGNED_BYTE,true,16,12);
-    if(!this.lodEbo){
+    if(mesh.world){
+      if(mesh.quads)gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,this._sharedIndex('u16',mesh.quads));
+    }else if(!this.lodEbo){
       this.lodEbo=gl.createBuffer();
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,this.lodEbo);
       const indices=lodIndices();this.lodIndexBytes=indices.byteLength;
@@ -641,7 +643,8 @@ export class Renderer {
       gl.bindVertexArray(null);
     }
     this.lodTiles.set(key,{tx:tile.tx,tz:tile.tz,vao,vbo,vegVao,vegVbo,vegCount:veg.count,features:veg.features,
-      bytes:mesh.buffer.byteLength+veg.buffer.byteLength,minY:mesh.minY,maxY:Math.max(mesh.maxY,veg.maxY)});
+      bytes:mesh.buffer.byteLength+veg.buffer.byteLength,minY:mesh.minY,maxY:Math.max(mesh.maxY,veg.maxY),
+      world:mesh.world||false,ranges:mesh.ranges,chunkMask:mesh.chunkMask??65535,coverage:tile.coverage||null});
     this.lodVersion++;
   }
   removeLodTile(key) {
@@ -657,9 +660,12 @@ export class Renderer {
     if(this.lodCubeVbo){this.gl.deleteBuffer(this.lodCubeVbo);this.lodCubeVbo=null;this.lodCubeBytes=0;}
   }
   lodStats() {
-    let bytes=this.lodIndexBytes+this.lodCubeBytes,features=0,instances=0;
-    for(const t of this.lodTiles.values()){bytes+=t.bytes;features+=t.features;instances+=t.vegCount;}
-    return {tiles:this.lodTiles.size,bytes,features,instances};
+    let bytes=this.lodIndexBytes+this.lodCubeBytes,features=0,instances=0,worldTiles=0,worldColumns=0,worldQuads=0,worldUnreadable=0;
+    for(const t of this.lodTiles.values()){
+      bytes+=t.bytes;features+=t.features;instances+=t.vegCount;
+      if(t.world){worldTiles++;worldColumns+=t.coverage?.columns||0;worldQuads+=t.coverage?.quads||0;worldUnreadable+=t.coverage?.unreadable||0;}
+    }
+    return {tiles:this.lodTiles.size,bytes,features,instances,worldTiles,worldColumns,worldQuads,worldUnreadable};
   }
 
   clear() {
@@ -960,6 +966,7 @@ export class Renderer {
       // Conservative tile AABB frustum (all sampled heights within min/max).
       const ax=32*(Math.abs(rx)+Math.abs(rz));
       for(const t of this.lodTiles.values()) {
+        if(!t.chunkMask)continue;
         const x=t.tx*64+32-eye[0],z=t.tz*64+32-eye[2],y=(t.minY+t.maxY)/2-eye[1];
         const hy=(t.maxY-t.minY)/2;
         const d=x*fx+y*fy+z*fz, pr=32*(Math.abs(fx)+Math.abs(fz))+hy*Math.abs(fy);
@@ -967,7 +974,8 @@ export class Renderer {
         if(d+pr<.1||d-pr>far||Math.abs(x*rx+z*rz)-ax>(d+pr)*tanX||
            Math.abs(x*ux+y*uy+z*uz)-py>(d+pr)*tanY)continue;
         const hasFull=(x,z)=>this.grid.has(Renderer.chunkKey(x,z));
-        const runs=lodRuns(t.tx,t.tz,cx,cz,nearRadius,lodRadius,hasFull);
+        const selected=lodRuns(t.tx,t.tz,cx,cz,nearRadius,lodRadius,hasFull);
+        const runs=t.world?worldLodRuns(t.ranges,lodMask(selected)&t.chunkMask):selected;
         if(!runs.length)continue;
         gl.uniform3f(u.uOffset,t.tx*64-originX,0,t.tz*64-originZ);
         gl.bindVertexArray(t.vao);
@@ -975,7 +983,7 @@ export class Renderer {
           gl.drawElements(gl.TRIANGLES,count,gl.UNSIGNED_SHORT,start*2);
           lodDraws++;lodTriangles+=count/3;
         }
-        if(lodSkirts){
+        if(lodSkirts&&!t.world){
           const skirts=lodSkirtRuns(t.tx,t.tz,cx,cz,nearRadius,lodRadius,hasFull);
           if(skirts.length){
             gl.disable(gl.CULL_FACE);

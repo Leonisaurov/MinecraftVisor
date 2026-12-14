@@ -80,6 +80,23 @@ try:
             colors=len(set(Image.open(out/(name+'.png')).convert('RGB').resize((96,60)).getdata()))
             captures.append({'label':label,'stats':stats,'colors':colors})
             assert stats['mesh']['vertices']>0 and colors>20 and stats['decodeErrors']==0 and not errors,report
+        # Move outside the near ring, point towards the saved structure, and
+        # verify the distant geometry comes from the original saved columns.
+        x,y,z=focus;dx,dz=160,0
+        page.evaluate("(p)=>__visor.setPose(...p)",[x+dx,y+72,z+dz,math.atan2(-dx,dz),math.atan2(-72,160)])
+        page.wait_for_function("__visor.stats().pending===0 && __visor.stats().stream.uploads===0",timeout=120000)
+        page.wait_for_timeout(1000)
+        before_lod=page.evaluate("__visor.stats()")
+        def capture_lod(name):
+            (out/("world-lod-"+name+".png")).write_bytes(base64.b64decode(page.evaluate("__visor.capture()").split(",",1)[1]))
+        capture_lod("off")
+        page.evaluate("""() => {const e=document.getElementById('lod-distance');e.value='16';e.dispatchEvent(new Event('change'));}""")
+        page.wait_for_function("""() => {const l=__visor.stats().lod;if(l.errors)throw Error(l.lastError);return l.wanted>0 && l.tiles===l.wanted && l.pending===0;}""",timeout=120000)
+        page.wait_for_function("__visor.stats().render.lodTriangles>0",timeout=30000)
+        after_lod=page.evaluate("__visor.stats()");capture_lod("on")
+        assert after_lod['lod']['worldColumns']>0 and after_lod['lod']['worldUnreadable']==0
+        assert before_lod['mesh']['vertices']==after_lod['mesh']['vertices']
+        report['saved_world_lod']={'before':before_lod,'after':after_lod}
         report.update({'captures':captures,'browser_errors':errors})
         browser.close()
 finally:

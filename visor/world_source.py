@@ -246,6 +246,7 @@ class WorldSource:
             })
         return {
             "mode": "world",
+            "lod": bool(self.chunks[0]),
             "reader": READER,
             "world": self.name,
             "path": self.path,
@@ -280,6 +281,10 @@ class WorldSource:
         if decode_errors:
             result["decode_errors"] = decode_errors
         return result
+
+    def lod_tile(self, tx: int, tz: int):
+        from .world_lod import build_world_tile
+        return build_world_tile(self, tx, tz)
 
     def entities(self, dim: Optional[int] = None) -> List[Dict[str, Any]]:
         """Actores reales guardados en la db (animales, mobs, ítems...)."""
