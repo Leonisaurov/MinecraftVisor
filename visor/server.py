@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .seed_source import SeedSource
+from .chunk_binary import encode_chunk
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB = os.path.join(ROOT, "web")
@@ -314,14 +315,15 @@ class Handler(BaseHTTPRequestHandler):
         if dim not in (0, 1, 2):
             self._error(400, "dimensión no soportada")
             return
-        ck = (id(source), dim, cx, cz)
+        binary = query.get("format", [""])[0] == "bin"
+        content_type = "application/x-minecraftvisor-chunk" if binary else "application/json; charset=utf-8"
+        ck = (id(source), dim, cx, cz, binary)
         with CACHE_LOCK:
             cached = CHUNK_CACHE.get(ck)
             if cached is not None:
                 CHUNK_CACHE.move_to_end(ck)
         if cached is not None:
-            self._send(200, cached, "application/json; charset=utf-8",
-                       gzip_ok=True, gzip_level=1)
+            self._send(200, cached, content_type, gzip_ok=True, gzip_level=1)
             return
         try:
             data = source.chunk(cx, cz, dim)
@@ -331,10 +333,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if data is None:
             data = {"x": cx, "z": cz, "dim": dim, "sections": [], "empty": True}
-        payload = json_bytes(data)
+        payload = encode_chunk(data) if binary else json_bytes(data)
         cache_chunk(ck, payload)
-        self._send(200, payload, "application/json; charset=utf-8",
-                   gzip_ok=True, gzip_level=1)
+        self._send(200, payload, content_type, gzip_ok=True, gzip_level=1)
 
 
 def main(argv: list[str] | None = None) -> int:

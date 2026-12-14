@@ -1,6 +1,7 @@
 // Worker de meshing: convierte subchunks Bedrock en mallas de vértices.
 import { loadTextureAssets, appearance, voxelShape, variantKey, blockGeometry } from './textures.js';
 import { sectionLinks } from './visibility.js';
+import { decodeBinaryChunk } from './chunk_binary.js';
 
 const Y_MIN = -64;
 const Y_MAX = 319;
@@ -541,7 +542,7 @@ function decodeChunk(msg) {
         const code = paletteCode[local[0]];
         if (code) for (let pos = 0; pos < 4096; pos++) output[base + CODE_OFF[pos]] = code;
       } else {
-        const words = new Uint32Array(b64ToBuffer(storage.words));
+        const words = storage.words instanceof Uint32Array ? storage.words : new Uint32Array(b64ToBuffer(storage.words));
         const [wi, sh] = unpackTables(bits);
         const mask = (1 << bits) - 1;
         for (let pos = 0; pos < 4096; pos++) {
@@ -2271,9 +2272,10 @@ async function handleLoad(msg,request) {
   }
   let data;
   if(!empty.has(key)) {
-    const res = await fetch(`/api/chunk?x=${msg.cx}&z=${msg.cz}&dim=${msg.dim}`,{signal:request.controller.signal});
+    const res = await fetch(`/api/chunk?x=${msg.cx}&z=${msg.cz}&dim=${msg.dim}&format=bin`,{signal:request.controller.signal});
     if (!res.ok) throw new Error('HTTP ' + res.status);
-    data = await res.json();
+    data = res.headers?.get('content-type')?.startsWith('application/x-minecraftvisor-chunk')
+      ? decodeBinaryChunk(await res.arrayBuffer()) : await res.json();
   }
   if(!current(key,request)) return;
   if (!data?.sections?.length) {

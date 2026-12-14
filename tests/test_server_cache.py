@@ -73,6 +73,13 @@ class TestChunkCache(unittest.TestCase):
         self.assertEqual(a, a2)
         self.assertNotEqual(a, b)
 
+    def test_binary_http_compatibility(self):
+        from test_chunk_binary import decode_reference
+        data = json.loads(self._get("/api/chunk?x=7&z=-9&dim=0"))
+        b = self._get("/api/chunk?x=7&z=-9&dim=0&format=bin")
+        self.assertEqual(decode_reference(b), data)
+        self.assertEqual(b, self._get("/api/chunk?x=7&z=-9&dim=0&format=bin"))
+
     def test_entities_cached_per_dimension(self) -> None:
         source = server.get_source()
         calls = {"n": 0}

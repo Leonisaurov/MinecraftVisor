@@ -23,6 +23,7 @@ jobs:
           node tests/mesher_check.mjs
           node tests/renderer_check.mjs
           node tests/visibility_check.mjs
+          node tests/chunk_binary_check.mjs
       - name: Archive exact source revision
         run: git archive --format=zip --output=visor-source.zip HEAD
       - uses: actions/upload-artifact@v4
