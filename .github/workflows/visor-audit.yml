@@ -152,7 +152,11 @@ jobs:
                     const el=document.getElementById('lod-distance');
                     el.value='32';el.dispatchEvent(new Event('change'));
                   }""")
-                  page.wait_for_function("__visor.stats().lod.tiles > 200 && __visor.stats().lod.pending === 0",timeout=120000)
+                  page.wait_for_function("""() => {
+                    const l=__visor.stats().lod;
+                    if(l.errors)throw Error(l.lastError);
+                    return l.wanted>200 && l.tiles===l.wanted && l.pending===0;
+                  }""",timeout=120000,polling=250)
                   page.wait_for_function("__visor.stats().render.lodTriangles > 0",timeout=30000)
                   after=page.evaluate("__visor.stats()")
                   (out/"lod-on.png").write_bytes(base64.b64decode(page.evaluate("__visor.capture()").split(",",1)[1]))
@@ -170,7 +174,11 @@ jobs:
                   assert changed==0, changed
                   assert not errors, errors
               finally:
-                  (out / "browser.json").write_text(json.dumps({"results":results,"errors":errors,"backend":"software SwiftShader, not a hardware benchmark"}, indent=2))
+                  try:
+                      final_stats=page.evaluate("window.__visor?.stats()")
+                  except Exception:
+                      final_stats=None
+                  (out / "browser.json").write_text(json.dumps({"results":results,"errors":errors,"final_stats":final_stats,"backend":"software SwiftShader, not a hardware benchmark"}, indent=2))
                   browser.close()
           PY
       - name: Render layered synthetic HTTP fixture

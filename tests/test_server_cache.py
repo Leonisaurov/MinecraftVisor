@@ -94,7 +94,10 @@ class TestChunkCache(unittest.TestCase):
             self.assertEqual(a,self._get("/api/lod?x=-3&z=5"))
             self.assertEqual(calls,[(-3,5)])
             self.assertTrue(json.loads(a)["approximate"])
-            for path in ("/api/lod?x=foo", "/api/lod?x=999999", "/api/lod?dim=1"):
+            batch = json.loads(self._get("/api/lod?tiles=-3,5%3B-2,5"))
+            self.assertEqual(batch["tiles"][0],json.loads(a))
+            self.assertEqual(calls,[(-3,5),(-2,5)])
+            for path in ("/api/lod?x=foo", "/api/lod?x=999999", "/api/lod?dim=1", "/api/lod?tiles=0,0%3B0,0", "/api/lod?tiles=1,2,3"):
                 with self.assertRaises(HTTPError) as e:
                     self._get(path)
                 self.assertEqual(e.exception.code,400)

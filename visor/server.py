@@ -169,7 +169,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": message}, status=status)
 
     def log_message(self, fmt: str, *args) -> None:  # silencio salvo errores
-        if args and str(args[1]).startswith(("4", "5")):
+        if len(args) >= 2 and str(args[1]).startswith(("4", "5")):
             super().log_message(fmt, *args)
 
     # ------------------------------------------------------------- routing
@@ -308,27 +308,42 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(source, SeedSource):
             self._error(409, "LOD solo disponible para semillas procedurales")
             return
+        batch = "tiles" in query
         try:
-            tx, tz, dim = (int(query.get(k, ["0"])[0]) for k in ("x", "z", "dim"))
+            dim = int(query.get("dim", ["0"])[0])
+            if batch:
+                raw = query["tiles"][0].split(";")
+                if not 1 <= len(raw) <= 16:
+                    raise ValueError("cantidad de tiles fuera de límite")
+                coords = [tuple(map(int, pair.split(","))) for pair in raw]
+                if any(len(p) != 2 for p in coords) or len(set(coords)) != len(coords):
+                    raise ValueError("tiles inválidos o duplicados")
+            else:
+                coords = [(int(query.get("x", ["0"])[0]),int(query.get("z", ["0"])[0]))]
         except ValueError:
             self._error(400, "coordenadas LOD inválidas")
             return
-        if dim != 0 or any(t * 4 < -CHUNK_COORD_LIMIT or t * 4 + 3 > CHUNK_COORD_LIMIT for t in (tx, tz)):
+        if dim != 0 or any(t * 4 < -CHUNK_COORD_LIMIT or t * 4 + 3 > CHUNK_COORD_LIMIT
+                           for pair in coords for t in pair):
             self._error(400, "tile LOD fuera de límite")
             return
-        key = (source.seed, tx, tz)
-        with CACHE_LOCK:
-            payload = LOD_CACHE.get(key)
-            if payload is not None:
-                LOD_CACHE.move_to_end(key)
-        if payload is None:
-            payload = json_bytes(source.lod_tile(tx, tz))
+        parts = []
+        for tx,tz in coords:
+            key = (source.seed, tx, tz)
             with CACHE_LOCK:
-                LOD_CACHE[key] = payload
-                LOD_CACHE.move_to_end(key)
-                while len(LOD_CACHE) > LOD_CACHE_MAX:
-                    LOD_CACHE.popitem(last=False)
-        self._send(200, payload, "application/json; charset=utf-8", gzip_ok=True, gzip_level=1)
+                payload = LOD_CACHE.get(key)
+                if payload is not None:
+                    LOD_CACHE.move_to_end(key)
+            if payload is None:
+                payload = json_bytes(source.lod_tile(tx, tz))
+                with CACHE_LOCK:
+                    LOD_CACHE[key] = payload
+                    LOD_CACHE.move_to_end(key)
+                    while len(LOD_CACHE) > LOD_CACHE_MAX:
+                        LOD_CACHE.popitem(last=False)
+            parts.append(payload)
+        body = b'{"tiles":[' + b','.join(parts) + b']}' if batch else parts[0]
+        self._send(200, body, "application/json; charset=utf-8", gzip_ok=True, gzip_level=1)
 
     def _chunk(self, query: dict) -> None:
         source = get_source()

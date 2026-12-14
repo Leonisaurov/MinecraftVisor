@@ -53,15 +53,19 @@ export function atlasColors(image,meta,appearance){
     cache.set(name,color);return color;
   };
 }
+// Bounded batches: two HTTP requests, eight tiles per request.
+const BATCH_SIZE=8, MAX_BATCHES=2;
 export class LodStream {
-  constructor(renderer,colors,fetcher=fetch){
+  constructor(renderer,colors,fetcher=(...args)=>globalThis.fetch(...args)){
     this.renderer=renderer;this.colors=colors;this.fetcher=fetcher;
-    this.pending=new Map();this.wanted=new Set();this.failed=new Map();this.errors=0;
+    this.pending=new Map();this.batches=new Set();this.wanted=new Set();this.failed=new Map();
+    this.errors=0;this.lastError=null;this.cancelled=0;this.httpRequests=0;
     this.last='';this.order=[];
   }
   reset(){
-    for(const req of this.pending.values())req.abort();
-    this.pending.clear();this.wanted.clear();this.failed.clear();this.order=[];this.last='';this.errors=0;
+    for(const req of this.batches)req.ctl.abort();
+    this.batches.clear();this.pending.clear();this.wanted.clear();this.failed.clear();
+    this.order=[];this.last='';this.errors=0;this.lastError=null;this.cancelled=0;this.httpRequests=0;
     this.renderer.clearLod();
   }
   update(cx,cz,near,far,nearReady){
@@ -74,25 +78,45 @@ export class LodStream {
           if(lodRuns(tx,tz,cx,cz,near,far).length)want.push({tx,tz,key:tx+','+tz});
       want.sort((a,b)=>Math.hypot(a.tx*4+1.5-cx,a.tz*4+1.5-cz)-Math.hypot(b.tx*4+1.5-cx,b.tz*4+1.5-cz));
       this.order=want;this.wanted=new Set(want.map(t=>t.key));
-      for(const [k,req] of this.pending)if(!this.wanted.has(k)){req.abort();this.pending.delete(k);}
+      for(const [k,req] of this.pending)if(!this.wanted.has(k)){this.pending.delete(k);this.cancelled++;}
+      for(const req of this.batches)if(!req.tiles.some(t=>this.pending.get(t.key)===req)){
+        req.ctl.abort();this.batches.delete(req);
+      }
       for(const k of this.renderer.lodTiles.keys())if(!this.wanted.has(k))this.renderer.removeLodTile(k);
       for(const k of this.failed.keys())if(!this.wanted.has(k))this.failed.delete(k);
     }
     if(!nearReady||this.renderer.lodTiles.size===this.wanted.size)return;
-    for(const t of this.order){
-      if(this.pending.size>=2)break;
-      if(this.renderer.lodTiles.has(t.key)||this.pending.has(t.key)||(this.failed.get(t.key)||0)>performance.now())continue;
-      const ctl=new AbortController();this.pending.set(t.key,ctl);
-      Promise.resolve().then(()=>this.fetcher('/api/lod?x='+t.tx+'&z='+t.tz,{signal:ctl.signal}))
-        .then(r=>{if(!r.ok)throw Error('LOD HTTP '+r.status);return r.json();})
-        .then(tile=>{
-          if(this.pending.get(t.key)!==ctl||!this.wanted.has(t.key))return;
-          if(tile.tx!==t.tx||tile.tz!==t.tz||tile.approximate!==true)throw Error('invalid LOD identity');
-          this.renderer.setLodTile(tile,this.colors);this.failed.delete(t.key);
-        }).catch(e=>{
-          if(this.pending.get(t.key)===ctl){this.errors++;this.failed.set(t.key,performance.now()+5000);}
-        }).finally(()=>{if(this.pending.get(t.key)===ctl)this.pending.delete(t.key);});
-    }
+    const available=this.order.filter(t=>!this.renderer.lodTiles.has(t.key)&&!this.pending.has(t.key)&&
+      (this.failed.get(t.key)||0)<=performance.now());
+    while(this.batches.size<MAX_BATCHES&&available.length)this.requestBatch(available.splice(0,BATCH_SIZE));
   }
-  stats(){return {...this.renderer.lodStats(),wanted:this.wanted.size,pending:this.pending.size,errors:this.errors};}
+  requestBatch(tiles){
+    const req={tiles,ctl:new AbortController()};
+    this.batches.add(req);this.httpRequests++;
+    for(const t of tiles)this.pending.set(t.key,req);
+    // Fetch is a Web API: don't invoke the raw Window function with LodStream as its receiver.
+    const fetcher=this.fetcher;
+    Promise.resolve().then(()=>fetcher('/api/lod?tiles='+encodeURIComponent(tiles.map(t=>t.key).join(';')),{signal:req.ctl.signal}))
+      .then(r=>{if(!r.ok)throw Error('LOD HTTP '+r.status);return r.json();})
+      .then(data=>{
+        if(!this.batches.has(req))return;
+        if(!Array.isArray(data.tiles))throw Error('invalid LOD batch');
+        const byKey=new Map(data.tiles.map(tile=>[tile.tx+','+tile.tz,tile]));
+        for(const t of tiles){
+          if(this.pending.get(t.key)!==req||!this.wanted.has(t.key))continue;
+          const tile=byKey.get(t.key);
+          if(!tile||tile.approximate!==true)throw Error('missing LOD tile '+t.key);
+          this.renderer.setLodTile(tile,this.colors);this.failed.delete(t.key);
+        }
+      }).catch(e=>{
+        if(!this.batches.has(req))return;
+        this.errors++;this.lastError=String(e?.stack||e);
+        for(const t of tiles)if(this.pending.get(t.key)===req)this.failed.set(t.key,performance.now()+5000);
+      }).finally(()=>{
+        this.batches.delete(req);
+        for(const t of tiles)if(this.pending.get(t.key)===req)this.pending.delete(t.key);
+      });
+  }
+  stats(){return {...this.renderer.lodStats(),wanted:this.wanted.size,pending:this.pending.size,
+    batches:this.batches.size,requests:this.httpRequests,cancelled:this.cancelled,errors:this.errors,lastError:this.lastError};}
 }
