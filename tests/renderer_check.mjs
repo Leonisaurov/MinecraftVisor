@@ -78,7 +78,7 @@ r2.setChunk('0:0,0', 0, 0,
   { vertices: new Uint32Array(24 * 4 * 3), quads: 24, cutout: 0, secQuads: counts, indexType: 'u16' },
   null, -64, 320, sec.buffer, null);
 calls.length = 0;
-r2.render({ x: 8, y: 128, z: 8, yaw: 0, pitch: 0 }, { far: 200, fov: 70 });
+r2.render({ x: 8, y: 128, z: 8, yaw: 0, pitch: 0 }, { far: 200, fov: 70, sectionCull: false });
 const d2 = calls.filter((c) => c[0] === 'drawElements');
 // secciones 9..23 visibles (la 9 es el muro opaco que se ve desde fuera):
 // una racha que empieza en el quad 9
@@ -124,3 +124,15 @@ if (!r4.grid.has(Renderer.chunkKey(1,0)) || r4.chunks.size !== 0) throw Error('e
 r4.clear();
 if (r4.grid.size || r4.emptyChunks.size) throw Error('empty graph entry leaked');
 console.log('OK renderer: empty chunk graph lifecycle');
+
+// A tall column contains visible ground and off-screen high-altitude quads.
+const r5 = new Renderer(canvas,null);
+r5.setAtlas({width:1280,height:420},{cols:64,tile:16,pad:2,pitch:20,width:1280,height:420});
+const tall = new Uint32Array(24); tall[4]=2; tall[18]=7;
+r5.setChunk('tall',0,-1,{...mesh(9,0),secQuads:tall},null,0,240,new Uint8Array(24));
+const camera5 = {x:8,y:8,z:8,yaw:0,pitch:0};
+const base5 = r5.render(camera5,{far:256,sectionCull:false,force:true});
+const culled5 = r5.render(camera5,{far:256,sectionCull:true,force:true});
+if (base5.submittedQuads !== 9 || culled5.submittedQuads !== 2) throw Error('section frustum failed: '+JSON.stringify({base5,culled5}));
+if (culled5.drawCalls !== 2) throw Error('draw accounting failed');
+console.log('OK renderer: section frustum 9 -> 2 quads, same visible ground');

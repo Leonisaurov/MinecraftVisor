@@ -206,17 +206,15 @@ const DIRS_FLAT = new Int8Array(DIRS.flat());
 const RUN_START = new Int32Array(24);
 const RUN_QUADS = new Int32Array(24);
 function sectionRuns(counts, mask) {
-  let n = 0, before = 0, i = 0;
-  while (i < 24) {
-    if (!(counts[i] && (mask & (1 << i)))) { before += counts[i]; i++; continue; }
-    const start = before;
-    let quads = 0;
-    while (i < 24 && counts[i] && (mask & (1 << i))) {
-      quads += counts[i]; before += counts[i]; i++;
-    }
-    RUN_START[n] = start;
-    RUN_QUADS[n] = quads;
-    n++;
+  let n = 0, before = 0, active = false;
+  for (let i = 0; i < 24; i++) {
+    const count = counts[i];
+    if (!count) continue; // empty sections have no index gap
+    if (mask & (1 << i)) {
+      if (!active) { RUN_START[n] = before; RUN_QUADS[n++] = 0; active = true; }
+      RUN_QUADS[n - 1] += count;
+    } else active = false;
+    before += count;
   }
   return n;
 }
@@ -466,6 +464,17 @@ export class Renderer {
     };
     if (solid && solid.quads) entry.solid = this._uploadMesh(solid);
     if (liquid && liquid.quads) entry.liquid = this._uploadMesh(liquid);
+    // Per-pass counts must cover every submitted quad; legacy meshes fall back
+    // to chunk-only frustum culling rather than dropping unknown geometry.
+    const op = entry.solid && entry.solid.quads - entry.solid.cutout;
+    const cut = entry.solid?.cutout || 0;
+    const liq = entry.liquid?.quads || 0;
+    if ((!op || entry.solid.secQuads) && (!cut || entry.secCut) && (!liq || entry.liquid.secQuads)) {
+      let sectionMask = 0;
+      for (let i = 0; i < 24; i++) if ((entry.solid?.secQuads?.[i] || 0) +
+        (entry.secCut?.[i] || 0) + (entry.liquid?.secQuads?.[i] || 0)) sectionMask |= 1 << i;
+      entry.sectionMask = sectionMask;
+    } else entry.sectionMask = null;
     (entry.solid || entry.liquid ? this.chunks : this.emptyChunks).set(key, entry);
     this.grid.set(Renderer.chunkKey(cx, cz), entry);
     this._visVersion++;
@@ -597,6 +606,7 @@ export class Renderer {
     const fov = opts.fov || 70;
     const fogOn = opts.fog !== false;
     const maxChunks = opts.maxChunks || this.maxChunks || 220;
+    const sectionCull = opts.sectionCull !== false;
     // Repintar cuando nada cambió gasta GPU y batería sin aportar un píxel:
     // se reutiliza el último frame si cámara, tamaño, ajustes y chunks siguen igual.
     const last = this._lastDraw;
@@ -604,12 +614,18 @@ export class Renderer {
         last.x === camera.x && last.y === camera.y && last.z === camera.z &&
         last.yaw === camera.yaw && last.pitch === camera.pitch &&
         last.fov === fov && last.far === far && last.fog === fogOn &&
-        last.max === maxChunks &&
+        last.max === maxChunks && last.sectionCull === sectionCull &&
         last.fc0 === fogColor[0] && last.fc1 === fogColor[1] && last.fc2 === fogColor[2] &&
         last.w === width && last.h === height && last.res === this.resScale &&
         last.vis === this._visVersion && last.atlas === this._atlasVersion) {
       return this._lastInfo;
     }
+    const submitStart = performance.now();
+    let drawCalls = 0, submittedQuads = 0;
+    const draw = (count, type, offset) => {
+      drawCalls++; submittedQuads += count / 6;
+      gl.drawElements(gl.TRIANGLES, count, type, offset);
+    };
     const fwd = forwardVector(camera.yaw, camera.pitch);
     const eye = [camera.x, camera.y, camera.z];
     const originX = Math.floor(eye[0] / 16) * 16;
@@ -650,7 +666,10 @@ export class Renderer {
     const rx = right[0], rz = right[2];
     const ux = up[0], uy = up[1], uz = up[2];
     // constantes del frustum fuera del bucle
-    const rx2 = 8 * Math.abs(rx) + 8 * Math.abs(rz);
+    // One-block guard band for vanilla models protruding past a cell boundary.
+    const rx2 = 9 * (Math.abs(rx) + Math.abs(rz));
+    const sectionDepthRadius = 9 * (Math.abs(fx) + Math.abs(fy) + Math.abs(fz));
+    const sectionUpRadius = 9 * (Math.abs(ux) + Math.abs(uy) + Math.abs(uz));
     for (const entry of this.chunks.values()) {
       entry.mask = 0xFFFFFF;
       if (visited) {
@@ -664,15 +683,31 @@ export class Renderer {
       const relx = entry.cx * 16 + 8 - eye[0];
       const rely = (entry.minY + entry.maxY) / 2 - eye[1];
       const relz = entry.cz * 16 + 8 - eye[2];
-      const hy = Math.max(8, (entry.maxY - entry.minY) / 2);
+      const hy = Math.max(8, (entry.maxY - entry.minY) / 2) + 1;
       const depth = relx * fx + rely * fy + relz * fz;
-      const ry2 = 8 * Math.abs(ux) + hy * Math.abs(uy) + 8 * Math.abs(uz);
-      const rz2 = 8 * Math.abs(fx) + hy * Math.abs(fy) + 8 * Math.abs(fz);
+      const ry2 = 9 * Math.abs(ux) + hy * Math.abs(uy) + 9 * Math.abs(uz);
+      const rz2 = 9 * Math.abs(fx) + hy * Math.abs(fy) + 9 * Math.abs(fz);
       const px = relx * rx + relz * rz;
       const py = relx * ux + rely * uy + relz * uz;
       if (depth + rz2 < 0.1 || depth - rz2 > far) continue;
       if (Math.abs(px) - rx2 > (depth + rz2) * tanX) continue;
       if (Math.abs(py) - ry2 > (depth + rz2) * tanY) continue;
+      if (sectionCull && entry.sectionMask !== null) {
+        const candidates = entry.mask & entry.sectionMask;
+        let mask = 0;
+        for (let bits = candidates; bits; bits &= bits - 1) {
+          const sy = 31 - Math.clz32(bits & -bits);
+          const y = (sy - 4) * 16 + 8 - eye[1];
+          const d = relx * fx + y * fy + relz * fz;
+          const py = relx * ux + y * uy + relz * uz;
+          if (d + sectionDepthRadius < 0.1 || d - sectionDepthRadius > far) continue;
+          if (Math.abs(px) - rx2 > (d + sectionDepthRadius) * tanX) continue;
+          if (Math.abs(py) - sectionUpRadius > (d + sectionDepthRadius) * tanY) continue;
+          mask |= 1 << sy;
+        }
+        if (!mask) continue;
+        entry.mask = mask;
+      }
       entry.depth = depth;
       visible.push(entry);
     }
@@ -691,7 +726,7 @@ export class Renderer {
       if (!mesh.secQuads || entry.mask === 0xFFFFFF) {
         gl.uniform3f(this.loc.offset, entry.cx * 16 - originX, 0, entry.cz * 16 - originZ);
         gl.bindVertexArray(mesh.vao);
-        gl.drawElements(gl.TRIANGLES, maxQuads * 6, mesh.type, 0);
+        draw(maxQuads * 6, mesh.type, 0);
         continue;
       }
       const runs = sectionRuns(mesh.secQuads, entry.mask);
@@ -699,11 +734,11 @@ export class Renderer {
       gl.uniform3f(this.loc.offset, entry.cx * 16 - originX, 0, entry.cz * 16 - originZ);
       gl.bindVertexArray(mesh.vao);
       if (runs > Renderer.MAX_RUNS) {
-        gl.drawElements(gl.TRIANGLES, maxQuads * 6, mesh.type, 0);
+        draw(maxQuads * 6, mesh.type, 0);
       } else {
         const size = mesh.type === gl.UNSIGNED_SHORT ? 2 : 4;
         for (let k = 0; k < runs; k++) {
-          gl.drawElements(gl.TRIANGLES, RUN_QUADS[k] * 6, mesh.type,
+          draw(RUN_QUADS[k] * 6, mesh.type,
             RUN_START[k] * 6 * size);
         }
       }
@@ -722,7 +757,7 @@ export class Renderer {
         const size = mesh.type === gl.UNSIGNED_SHORT ? 2 : 4;
         gl.uniform3f(this.cutLoc.offset, entry.cx * 16 - originX, 0, entry.cz * 16 - originZ);
         gl.bindVertexArray(mesh.vao);
-        gl.drawElements(gl.TRIANGLES, mesh.cutout * 6, mesh.type, base * 6 * size);
+        draw(mesh.cutout * 6, mesh.type, base * 6 * size);
         continue;
       }
       const runs = sectionRuns(entry.secCut, entry.mask);
@@ -731,10 +766,10 @@ export class Renderer {
       gl.bindVertexArray(mesh.vao);
       const size = mesh.type === gl.UNSIGNED_SHORT ? 2 : 4;
       if (runs > Renderer.MAX_RUNS) {
-        gl.drawElements(gl.TRIANGLES, mesh.cutout * 6, mesh.type, base * 6 * size);
+        draw(mesh.cutout * 6, mesh.type, base * 6 * size);
       } else {
         for (let k = 0; k < runs; k++) {
-          gl.drawElements(gl.TRIANGLES, RUN_QUADS[k] * 6, mesh.type,
+          draw(RUN_QUADS[k] * 6, mesh.type,
             (base + RUN_START[k]) * 6 * size);
         }
       }
@@ -779,7 +814,7 @@ export class Renderer {
       if (!mesh.secQuads || entry.mask === 0xFFFFFF) {
         gl.uniform3f(this.loc.offset, entry.cx * 16 - originX, 0, entry.cz * 16 - originZ);
         gl.bindVertexArray(mesh.vao);
-        gl.drawElements(gl.TRIANGLES, mesh.quads * 6, mesh.type, 0);
+        draw(mesh.quads * 6, mesh.type, 0);
         continue;
       }
       const runs = sectionRuns(mesh.secQuads, entry.mask);
@@ -787,11 +822,11 @@ export class Renderer {
       gl.uniform3f(this.loc.offset, entry.cx * 16 - originX, 0, entry.cz * 16 - originZ);
       gl.bindVertexArray(mesh.vao);
       if (runs > Renderer.MAX_RUNS) {
-        gl.drawElements(gl.TRIANGLES, mesh.quads * 6, mesh.type, 0);
+        draw(mesh.quads * 6, mesh.type, 0);
       } else {
         const size = mesh.type === gl.UNSIGNED_SHORT ? 2 : 4;
         for (let k = 0; k < runs; k++) {
-          gl.drawElements(gl.TRIANGLES, RUN_QUADS[k] * 6, mesh.type,
+          draw(RUN_QUADS[k] * 6, mesh.type,
             RUN_START[k] * 6 * size);
         }
       }
@@ -800,10 +835,11 @@ export class Renderer {
     gl.disable(gl.BLEND);
     gl.enable(gl.CULL_FACE);
     gl.bindVertexArray(null);
-    const info = { visible: visible.length, total: this.chunks.size };
+    const info = { visible: visible.length, total: this.chunks.size,
+      drawCalls: drawCalls + 1, submittedQuads, cpuSubmitMs: performance.now() - submitStart };
     this._lastDraw = {
       x: camera.x, y: camera.y, z: camera.z, yaw: camera.yaw, pitch: camera.pitch,
-      fov, far, fog: fogOn, max: maxChunks,
+      fov, far, fog: fogOn, max: maxChunks, sectionCull,
       fc0: fogColor[0], fc1: fogColor[1], fc2: fogColor[2],
       w: width, h: height, res: this.resScale,
       vis: this._visVersion, atlas: this._atlasVersion,

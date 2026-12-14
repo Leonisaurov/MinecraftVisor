@@ -1221,6 +1221,7 @@ window.__visor = {
       pending: state.pending.size,
       meshes: state.renderer ? state.renderer.chunks.size : 0,
       mesh: state.renderer ? state.renderer.meshStats() : null,
+      render: state.lastInfo,
       entities: state.entities.length,
       cam: { ...state.cam },
       dim: state.dim,

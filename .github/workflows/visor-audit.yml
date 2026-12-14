@@ -47,7 +47,7 @@ jobs:
           python - <<'PY'
           import base64, io, json, time
           from pathlib import Path
-          from PIL import Image
+          from PIL import Image, ImageChops
           from playwright.sync_api import sync_playwright
           out = Path("evidence")
           errors, results = [], []
@@ -76,6 +76,46 @@ jobs:
                       results.append({"label":label,"stats":stats,"context_lost":lost,"sample_colors":colors})
                       assert not lost and stats["mesh"]["vertices"] > 0 and stats["visible"] > 0
                       assert colors > 20, "Unexpectedly uniform canvas"
+                      if label == "aerial":
+                          page.wait_for_function("window.__visor.state.pending.size === 0 && window.__visor.state.chunks.size >= (2*window.__visor.state.radius+1)**2", timeout=120000)
+                          bench = page.evaluate("""() => {
+                            const s = __visor.state, r = s.renderer, gl = r.gl;
+                            const prev = r.resScale; r.resScale = 1;
+                            const results = [];
+                            const opts = {far:s.radius*16+40,fov:s.fov,fog:s.fog,maxChunks:s.maxChunks,force:true};
+                            for (const [label,cam] of [["aerial",{...s.cam}],["ground",{...s.cam,y:92,pitch:0}]]) {
+                              const row = {label,cam,off:[],on:[],images:{}};
+                              function run(enabled) {
+                                gl.finish();
+                                const t = performance.now();
+                                const info = r.render(cam,{...opts,sectionCull:enabled});
+                                gl.finish();
+                                return {...info, synchronizedMs:performance.now()-t};
+                              }
+                              run(false); run(true);
+                              for(let i=0;i<6;i++) {
+                                for(const enabled of (i%2 ? [true,false] : [false,true])) row[enabled?"on":"off"].push(run(enabled));
+                              }
+                              for(const enabled of [false,true]) {
+                                run(enabled);
+                                row.images[enabled?"on":"off"]=r.canvas.toDataURL("image/png");
+                              }
+                              results.push(row);
+                            }
+                            r.resScale=prev;
+                            return {results,chunks:r.chunks.size,backend:"SwiftShader; synchronized software render, not physical GPU"};
+                          }""")
+                          for row in bench["results"]:
+                              imgs = []
+                              for mode in ("off","on"):
+                                  raw = base64.b64decode(row["images"][mode].split(",",1)[1])
+                                  (out / ("ab-"+row["label"]+"-"+mode+".png")).write_bytes(raw)
+                                  imgs.append(Image.open(io.BytesIO(raw)).convert("RGB"))
+                              diff = ImageChops.difference(*imgs)
+                              row["pixel_difference"] = sum(p != (0,0,0) for p in diff.getdata())
+                              row["pixels"] = imgs[0].width * imgs[0].height
+                              del row["images"]
+                          (out / "benchmark.json").write_text(json.dumps(bench,indent=2))
                   assert not errors, errors
               finally:
                   (out / "browser.json").write_text(json.dumps({"results":results,"errors":errors,"backend":"software SwiftShader, not a hardware benchmark"}, indent=2))
