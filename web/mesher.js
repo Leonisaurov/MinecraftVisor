@@ -621,7 +621,7 @@ function decodeChunk(msg) {
       tintPacked[i * 3 + f] = r | (g << 8) | (b << 16);
     }
   }
-  return { cx: msg.cx, cz: msg.cz, dim: msg.dim | 0, names, keys, codes, occupied, overlays, tiles, tints, tintPacked, shapes, axes, full, cover, cat, cut, liquidHeights, emission };
+  return { cx: msg.cx, cz: msg.cz, dim: msg.dim | 0, decodeErrors: msg.decode_errors || [], names, keys, codes, occupied, overlays, tiles, tints, tintPacked, shapes, axes, full, cover, cat, cut, liquidHeights, emission };
 }
 
 function chunkKey(dim, cx, cz) { return dim + ':' + cx + ',' + cz; }
@@ -2353,7 +2353,7 @@ function meshChunk(ch, genId, requestId, remesh=false, lighting=false) {
   const l = liquid.finish();
   self.postMessage({
     type: 'mesh', key: chunkKey(ch.dim, ch.cx, ch.cz), cx: ch.cx, cz: ch.cz, dim: ch.dim,
-    gen: genId, requestId, remesh, unsupportedLayers,
+    gen: genId, requestId, remesh, unsupportedLayers, decodeErrors:ch.decodeErrors.length,
     minY: maxSec < 0 ? Y_MIN : (minSec - 4) * 16,
     maxY: maxSec < 0 ? Y_MAX + 1 : (maxSec - 4) * 16 + 16,
     sec: sec.buffer,
@@ -2399,11 +2399,11 @@ async function handleLoad(msg,request) {
   }
   if(!current(key,request)) return;
   if (!data?.sections?.length) {
-    empty.add(key);
+    if (!data?.decode_errors?.length) empty.add(key);
     shareHalo(msg,request,null);
     trimChunks();
     wakeWaiters();
-    self.postMessage({type:'empty',key,cx:msg.cx,cz:msg.cz,dim:msg.dim|0,gen:msg.gen,requestId:request.id});
+    self.postMessage({type:'empty',key,cx:msg.cx,cz:msg.cz,dim:msg.dim|0,gen:msg.gen,requestId:request.id,decodeErrors:data?.decode_errors?.length || 0});
     return;
   }
   const ch = decodeChunk({ ...data, cx: msg.cx, cz: msg.cz, dim: msg.dim | 0 });

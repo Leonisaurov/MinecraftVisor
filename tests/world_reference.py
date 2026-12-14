@@ -1,9 +1,10 @@
 """Read a public original Bedrock reference and render it in Chromium."""
-import base64,hashlib,json,os,subprocess,sys,time,urllib.request
+import base64,hashlib,json,math,os,struct,subprocess,sys,time,urllib.request
 from pathlib import Path
 from PIL import Image
 from playwright.sync_api import sync_playwright
 from visor.world_source import WorldSource
+from visor.bedrock_reader import _get_index
 
 world=Path(sys.argv[1]).resolve();out=Path(sys.argv[2]);out.mkdir(exist_ok=True)
 sha=lambda:hashlib.sha256(world.read_bytes()).hexdigest()
@@ -15,9 +16,13 @@ try:
     coords=sorted(source.chunks[0],key=lambda p:(p[0]-cx)**2+(p[1]-cz)**2)
     assert coords
     counts={};decoded=0;errors=[];sections=0;layers=0
-    for x,z in coords[:32]:
+    structures=[];missing=[]
+    terrain={'minecraft:'+n for n in ('air','cave_air','void_air','bedrock','dirt','grass','grass_block','stone','water','flowing_water')}
+    for x,z in coords:
         chunk=source.chunk(x,z,0)
-        if not chunk:continue
+        if not chunk:
+            missing.append([x,z]);continue
+        points=[]
         errors.extend({'x':x,'z':z,**e} for e in chunk.get('decode_errors',[]))
         if chunk['sections']:decoded+=1
         for sec in chunk['sections']:
@@ -25,8 +30,19 @@ try:
             for storage in sec.get('storages',[sec]):
                 layers+=1
                 for p in storage['palette']:counts[p['name']]=counts.get(p['name'],0)+1
-    report.update({'decoded_chunks':decoded,'sections':sections,'layers':layers,'palette_names':counts,'decode_errors':errors,'entities':len(source.entities())})
-    assert decoded>0 and len(counts)>5 and not errors,report
+                interesting={i for i,p in enumerate(storage['palette']) if p['name'] not in terrain}
+                if not interesting:continue
+                raw=base64.b64decode(storage['words']);bits=storage['bits']
+                words=struct.unpack('<'+str(len(raw)//4)+'I',raw)
+                for pos in range(4096):
+                    if _get_index(words,bits,pos) in interesting:
+                        points.append([x*16+(pos>>8),sec['cy']*16+(pos&15),z*16+((pos>>4)&15)])
+        if points:structures.append((len(points),points))
+    assert structures,'reference has no structures'
+    _,points=max(structures,key=lambda item:item[0])
+    focus=[(min(p[i] for p in points)+max(p[i] for p in points))/2 for i in range(3)]
+    report.update({'indexed_chunks':len(coords),'decoded_chunks':decoded,'empty_or_missing_chunks':missing,'sections':sections,'layers':layers,'palette_names':counts,'decode_errors':errors,'entities':len(source.entities()),'structure_focus':focus})
+    assert decoded+len(missing)==len(coords) and decoded>0 and len(counts)>5 and not errors,report
 finally:
     source.close()
     report['sha256_after_direct']=sha()
@@ -49,15 +65,22 @@ try:
         page.on('pageerror',lambda e:errors.append(str(e)))
         page.goto('http://127.0.0.1:8768/')
         page.wait_for_function("__visor.stats().meshes>0 && __visor.stats().pending===0",timeout=120000)
-        page.evaluate("(p)=>__visor.setPose(p.x,p.y+24,p.z,0,-.45)",status['spawn'])
-        page.wait_for_timeout(1200)
-        stats=page.evaluate('__visor.stats()')
-        raw=base64.b64decode(page.evaluate('__visor.capture()').split(',',1)[1])
-        (out/'world-reference.png').write_bytes(raw)
-        page.screenshot(path=str(out/'world-reference-ui.png'))
-        colors=len(set(Image.open(out/'world-reference.png').convert('RGB').resize((96,60)).getdata()))
-        report.update({'browser':stats,'colors':colors,'browser_errors':errors})
-        assert stats['mesh']['vertices']>0 and colors>20 and not errors,report
+        captures=[]
+        for label,dx,dy,dz in [('reference',24,18,24),('detail',12,8,-12),('overview',40,50,-40)]:
+            x,y,z=focus
+            yaw=math.atan2(-dx,dz);pitch=math.atan2(-dy,math.hypot(dx,dz))
+            page.evaluate("(p)=>__visor.setPose(...p)",[x+dx,y+dy,z+dz,yaw,pitch])
+            page.wait_for_function("__visor.stats().pending===0 && __visor.stats().visible>0 && __visor.stats().stream.uploads===0",timeout=120000)
+            page.wait_for_timeout(1200)
+            stats=page.evaluate('__visor.stats()')
+            raw=base64.b64decode(page.evaluate('__visor.capture()').split(',',1)[1])
+            name='world-'+label
+            (out/(name+'.png')).write_bytes(raw)
+            page.screenshot(path=str(out/(name+'-ui.png')))
+            colors=len(set(Image.open(out/(name+'.png')).convert('RGB').resize((96,60)).getdata()))
+            captures.append({'label':label,'stats':stats,'colors':colors})
+            assert stats['mesh']['vertices']>0 and colors>20 and stats['decodeErrors']==0 and not errors,report
+        report.update({'captures':captures,'browser_errors':errors})
         browser.close()
 finally:
     p.terminate()

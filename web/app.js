@@ -363,7 +363,7 @@ function onWorkerMessage(msg) {
     releaseSlot();
   } else if (msg.type === 'empty') {
     state.renderer?.setChunk(msg.key, msg.cx, msg.cz, null, null, -64, 320, new Uint8Array(24));
-    state.chunks.set(msg.key, { cx: msg.cx, cz: msg.cz, dim: msg.dim, empty: true });
+    state.chunks.set(msg.key, { cx: msg.cx, cz: msg.cz, dim: msg.dim, empty: true, decodeErrors:msg.decodeErrors || 0 });
     state.pending.delete(msg.key);
     state.queued.delete(msg.key);
     releaseSlot();
@@ -546,7 +546,7 @@ function processUploads() {
     state.renderer.setChunk(msg.key, msg.cx, msg.cz,
       meshData(msg.solid, msg.secO), meshData(msg.liquid, msg.secL),
       msg.minY, msg.maxY, msg.sec, msg.secC, msg.links);
-    state.chunks.set(msg.key, { cx: msg.cx, cz: msg.cz, dim: msg.dim, unsupportedLayers: msg.unsupportedLayers || 0 });
+    state.chunks.set(msg.key, { cx: msg.cx, cz: msg.cz, dim: msg.dim, unsupportedLayers: msg.unsupportedLayers || 0, decodeErrors:msg.decodeErrors || 0 });
     state.pending.delete(msg.key);
     if (performance.now() - t0 > budget) break;
   }
@@ -776,7 +776,8 @@ function updateHud(info, dt) {
   const chunk = `${Math.floor(c.x / 16)}, ${Math.floor(c.z / 16)}`;
   const res = state.resScale < 1 ? ` · res ${Math.round(state.resScale * 100)}%` : '';
   const unsupported = [...state.chunks.values()].reduce((n,c) => n + (c.unsupportedLayers || 0),0);
-  const layerWarning = unsupported ? ` · capas no representadas: ${unsupported}` : '';
+  const decodeErrors = [...state.chunks.values()].reduce((n,c) => n + (c.decodeErrors || 0),0);
+  const layerWarning = (unsupported ? ` · capas no representadas: ${unsupported}` : '') + (decodeErrors ? ` · errores de lectura: ${decodeErrors}` : '');
   $('stats').textContent =
     `${state.fps} fps · vel ${state.speed} · chunk ${chunk} · ` +
     `${info.visible}/${info.total} mallas · ${state.entities.length} ent.${res}${layerWarning}${info.lodTriangles?' · LOD aproximado '+info.lodTriangles+' tris':''}`;
@@ -1321,6 +1322,7 @@ window.__visor = {
       animation:state.renderer?.animationStats()||null,
       render: state.lastInfo,
       unsupportedLayers: [...state.chunks.values()].reduce((n, c) => n + (c.unsupportedLayers || 0), 0),
+      decodeErrors: [...state.chunks.values()].reduce((n,c) => n + (c.decodeErrors || 0),0),
       entities: state.entities.length,
       cam: { ...state.cam },
       dim: state.dim,
