@@ -615,8 +615,9 @@ function loop(t) {
   processUploads();
   if(state.animateTextures)state.renderer.animateAtlas(t);
   const lodOpts=renderOpts();
+  const lodBounds=state.status?.mode==='world'?state.status.dimensions?.find(d=>d.id===state.dim)?.bounds:null;
   state.lod?.update(Math.floor(state.cam.x/16),Math.floor(state.cam.z/16),
-    state.radius,lodOpts.lodRadius,state.pending.size===0);
+    state.radius,lodOpts.lodRadius,state.pending.size===0,lodBounds);
 
   const info = state.renderer.render(state.cam, renderOpts());
   // el renderer reutiliza el frame anterior si nada cambió; se recuerda

@@ -660,12 +660,12 @@ export class Renderer {
     if(this.lodCubeVbo){this.gl.deleteBuffer(this.lodCubeVbo);this.lodCubeVbo=null;this.lodCubeBytes=0;}
   }
   lodStats() {
-    let bytes=this.lodIndexBytes+this.lodCubeBytes,features=0,instances=0,worldTiles=0,worldColumns=0,worldQuads=0,worldUnreadable=0,worldSideQuads=0,worldSideOmitted=0;
+    let bytes=this.lodIndexBytes+this.lodCubeBytes,features=0,instances=0,worldTiles=0,worldColumns=0,worldQuads=0,worldUnreadable=0,worldSideQuads=0,worldSideOmitted=0,worldSideRaw=0;
     for(const t of this.lodTiles.values()){
       bytes+=t.bytes;features+=t.features;instances+=t.vegCount;
-      if(t.world){worldTiles++;worldColumns+=t.coverage?.columns||0;worldQuads+=t.coverage?.quads||0;worldUnreadable+=t.coverage?.unreadable||0;worldSideQuads+=t.coverage?.sideQuads||0;worldSideOmitted+=t.coverage?.sideOmitted||0;}
+      if(t.world){worldTiles++;worldColumns+=t.coverage?.columns||0;worldQuads+=t.coverage?.quads||0;worldUnreadable+=t.coverage?.unreadable||0;worldSideQuads+=t.coverage?.sideQuads||0;worldSideOmitted+=t.coverage?.sideOmitted||0;worldSideRaw+=t.coverage?.sideRaw||0;}
     }
-    return {tiles:this.lodTiles.size,bytes,features,instances,worldTiles,worldColumns,worldQuads,worldUnreadable,worldSideQuads,worldSideOmitted};
+    return {tiles:this.lodTiles.size,bytes,features,instances,worldTiles,worldColumns,worldQuads,worldUnreadable,worldSideQuads,worldSideOmitted,worldSideRaw};
   }
 
   clear() {

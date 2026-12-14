@@ -1,7 +1,7 @@
 import base64
 import struct
 import unittest
-from visor.world_lod import top_columns,greedy_rectangles,build_world_tile
+from visor.world_lod import merge_side_spans, top_columns,greedy_rectangles,build_world_tile
 from visor.subchunk_wire import serialize_storages
 
 def make_section(cy, placements, names):
@@ -56,7 +56,7 @@ class TestWorldLOD(unittest.TestCase):
         a=make_section(0,[(15,0,0,1),(15,4,0,1)],["air","stone"])
         b=make_section(0,[(0,1,0,1)],["air","stone"])
         tile=build_world_tile(Fake({(0,0):{"sections":[a]},(1,0):{"sections":[b]}}),0,0)
-        self.assertIn([15,0,1,4,5,0],tile["sides"][0])
+        self.assertIn([15,0,1,4,5,1,0],tile["sides"][0])
         self.assertFalse(any(p[0:3]==[15,0,1] and p[3]<4 for p in tile["sides"][0]))
         # Air gaps cannot be bridged on any other face either.
         self.assertTrue(all(p[4]-p[3]==1 for p in tile["sides"][0]))
@@ -64,3 +64,17 @@ class TestWorldLOD(unittest.TestCase):
         adjacent=build_world_tile(Fake({(0,0):{"sections":[full]},(1,0):{"sections":[full]}}),0,0)
         self.assertFalse(any(p[0]==15 and p[2]==1 for p in adjacent["sides"][0]))
         self.assertFalse(any(p[0]==0 and p[2]==0 for p in adjacent["sides"][4]))
+
+    def test_merge_side_spans_preserves_exact_coverage(self):
+        stone={"name":"minecraft:stone","states":{}}
+        dirt={"name":"minecraft:dirt","states":{}}
+        raw=[[0,z,0,-4,0,stone] for z in range(16) if z!=7]
+        raw += [[x,3,2,1,4,dirt] for x in range(16)]
+        raw += [[0,7,0,-4,0,dirt]]
+        merged=merge_side_spans(raw)
+        self.assertEqual(len(merged),4)
+        expanded=[]
+        for x,z,face,lo,hi,span,mat in merged:
+            for i in range(span):
+                expanded.append([x+(i if face>=2 else 0),z+(i if face<2 else 0),face,lo,hi,mat])
+        self.assertCountEqual(raw,expanded)

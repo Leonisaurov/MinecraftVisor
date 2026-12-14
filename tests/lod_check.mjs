@@ -64,3 +64,14 @@ assert.equal(wallView.getFloat32(64,true),0);
 assert.equal(wallView.getUint8(76),72);
 wallTile.sides[0][0][3]=-20;assert.throws(()=>buildLodMesh(wallTile,()=>[]));
 console.log('OK saved-world side band: real extent, top-only ranges and shade');
+
+const spanTile={...wallTile,patches:Array.from({length:16},()=>[]),sides:Array.from({length:16},()=>[])};
+spanTile.sides[0]=[[0,2,0,4,5,7,0]];
+const spanView=new DataView(buildLodMesh(spanTile,()=>[100,100,100]).buffer);
+assert.equal(spanView.getFloat32(24,true),9);
+spanTile.sides[0][0][5]=15;assert.throws(()=>buildLodMesh(spanTile,()=>[]));
+stream.update(0,0,2,32,false,{minX:-64,minZ:-64,maxX:64,maxZ:64});
+assert.ok(stream.wanted.size<=4);
+assert.ok([...stream.wanted].every(k=>['-1,-1','-1,0','0,-1','0,0'].includes(k)));
+stream.reset();
+console.log('OK horizontal side merges and saved world bounds');

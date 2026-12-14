@@ -72,6 +72,30 @@ def greedy_rectangles(cells):
     return rects
 
 
+def merge_side_spans(sides):
+    # Equal orientation, plane, height interval and exact material/state.
+    groups={}
+    for x,z,face,lo,hi,material in sides:
+        plane,tangent=(x,z) if face<2 else (z,x)
+        key=(face,plane,lo,hi,json.dumps(material,sort_keys=True,separators=(",",":")))
+        if key not in groups:groups[key]=[material,[]]
+        groups[key][1].append(tangent)
+    merged=[]
+    for (face,plane,lo,hi,_),(material,positions) in groups.items():
+        start=prev=None
+        for p in sorted(set(positions)):
+            if start is not None and p!=prev+1:
+                x,z=(plane,start) if face<2 else (start,plane)
+                merged.append([x,z,face,lo,hi,prev-start+1,material])
+                start=None
+            if start is None:start=p
+            prev=p
+        if start is not None:
+            x,z=(plane,start) if face<2 else (start,plane)
+            merged.append([x,z,face,lo,hi,prev-start+1,material])
+    return merged
+
+
 def side_rectangles(cx,cz,layers,tops,get_view):
     # Faces: -X,+X,-Z,+Z. Neighbor is sampled using its actual column.
     # Unknown/missing neighbor is treated as a cut boundary for display only.
@@ -101,14 +125,16 @@ def side_rectangles(cx,cz,layers,tops,get_view):
                 while end<top and material_at(layers,col,end)==m:end+=1
                 sides.append([x,z,face,y,end,m]);y=end
     # High-value upper edges first if a pathological chunk exceeds the cap.
+    raw_count=len(sides)
+    sides=merge_side_spans(sides)
     omitted=max(0,len(sides)-MAX_SIDE_QUADS)
     if omitted:sides=sorted(sides,key=lambda p:(-p[4],p[0],p[1],p[2],p[3]))[:MAX_SIDE_QUADS]
-    return sides,omitted
+    return sides,omitted,raw_count
 
 
 def build_world_tile(source,tx,tz):
     patches=[];sides=[];palette=[];lookup={};views={}
-    coverage={"indexed":0,"decoded":0,"unreadable":0,"columns":0,"quads":0,"sideQuads":0,"sideOmitted":0}
+    coverage={"indexed":0,"decoded":0,"unreadable":0,"columns":0,"quads":0,"sideQuads":0,"sideOmitted":0,"sideRaw":0}
     def get_view(cx,cz):
         key=(cx,cz)
         if key not in views:
@@ -141,8 +167,9 @@ def build_world_tile(source,tx,tz):
             height,material=value
             cells.append((height,mat_id(material)));coverage["columns"]+=1
         rects=greedy_rectangles(cells)
-        wall,omitted=side_rectangles(cx,cz,layers,tops,get_view)
-        wall=[[*p[:5],mat_id(p[5])] for p in wall]
+        wall,omitted,raw_count=side_rectangles(cx,cz,layers,tops,get_view)
+        wall=[[*p[:6],mat_id(p[6])] for p in wall]
+        coverage["sideRaw"]+=raw_count
         coverage["quads"]+=len(rects);coverage["sideQuads"]+=len(wall);coverage["sideOmitted"]+=omitted
         patches.append(rects);sides.append(wall)
     return {"kind":"world-surface","tx":tx,"tz":tz,"size":64,"approximate":True,

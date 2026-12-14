@@ -90,15 +90,15 @@ export function buildWorldLodMesh(tile,colors){
     }
     topRanges.push([first*6,(n/64-first)*6]);
     for(const p of sides[k]){
-      if(!Array.isArray(p)||p.length!==6||!p.every(Number.isInteger))throw Error('invalid world side patch');
-      const [x,z,face,lo,hi,mat]=p;
-      if(x<0||x>=16||z<0||z>=16||face<0||face>3||lo< -64||hi>320||lo>=hi||hi-lo>8||mat<0||mat>=tile.palette.length)
+      if(!Array.isArray(p)||![6,7].includes(p.length)||!p.every(Number.isInteger))throw Error('invalid world side patch');
+      const [x,z,face,lo,hi]=p,span=p.length===7?p[5]:1,mat=p.at(-1);
+      if(x<0||x>=16||z<0||z>=16||face<0||face>3||lo< -64||hi>320||lo>=hi||hi-lo>8||span<1||(face<2?z:x)+span>16||mat<0||mat>=tile.palette.length)
         throw Error('world side patch outside chunk');
       const points=[
-        [[x,lo,z],[x,lo,z+1],[x,hi,z+1],[x,hi,z]],
-        [[x+1,lo,z+1],[x+1,lo,z],[x+1,hi,z],[x+1,hi,z+1]],
-        [[x+1,lo,z],[x,lo,z],[x,hi,z],[x+1,hi,z]],
-        [[x,lo,z+1],[x+1,lo,z+1],[x+1,hi,z+1],[x,hi,z+1]]
+        [[x,lo,z],[x,lo,z+span],[x,hi,z+span],[x,hi,z]],
+        [[x+1,lo,z+span],[x+1,lo,z],[x+1,hi,z],[x+1,hi,z+span]],
+        [[x+span,lo,z],[x,lo,z],[x,hi,z],[x+span,hi,z]],
+        [[x,lo,z+1],[x+span,lo,z+1],[x+span,hi,z+1],[x,hi,z+1]]
       ][face];
       quad(points,colors(tile.palette[mat],1)||[128,128,128],[.72,.8,.86,.76][face]);
     }
@@ -219,14 +219,15 @@ export class LodStream {
     this.order=[];this.last='';this.errors=0;this.lastError=null;this.cancelled=0;this.httpRequests=0;
     this.renderer.clearLod();
   }
-  update(cx,cz,near,far,nearReady){
+  update(cx,cz,near,far,nearReady,bounds=null){
     if(!far||far<=near){if(this.last)this.reset();return;}
-    const signature=[cx,cz,near,far].join(',');
+    const b=bounds&&['minX','minZ','maxX','maxZ'].every(k=>Number.isFinite(bounds[k]))?bounds:null;
+    const signature=[cx,cz,near,far,b?.minX,b?.minZ,b?.maxX,b?.maxZ].join(',');
     if(signature!==this.last){
       this.last=signature;const want=[];
       for(let tx=Math.floor((cx-far)/4);tx<=Math.floor((cx+far)/4);tx++)
         for(let tz=Math.floor((cz-far)/4);tz<=Math.floor((cz+far)/4);tz++)
-          if(lodRuns(tx,tz,cx,cz,near,far).length)want.push({tx,tz,key:tx+','+tz});
+          if((!b||(tx*64<b.maxX&&(tx+1)*64>b.minX&&tz*64<b.maxZ&&(tz+1)*64>b.minZ))&&lodRuns(tx,tz,cx,cz,near,far).length)want.push({tx,tz,key:tx+','+tz});
       want.sort((a,b)=>Math.hypot(a.tx*4+1.5-cx,a.tz*4+1.5-cz)-Math.hypot(b.tx*4+1.5-cx,b.tz*4+1.5-cz));
       this.order=want;this.wanted=new Set(want.map(t=>t.key));
       for(const [k,req] of this.pending)if(!this.wanted.has(k)){this.pending.delete(k);this.cancelled++;}
