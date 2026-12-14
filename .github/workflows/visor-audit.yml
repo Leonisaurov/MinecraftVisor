@@ -331,7 +331,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p entity-evidence
-          python tools/build_entity_models.py --pack entity-reference/resource_pack --entity minecraft:chicken --client minecraft:chicken=entity/chicken.entity.json --geometry geometry.chicken.v1.12=models/entity/chicken.geo.json >entity-evidence/import.json
+          python tools/build_entity_models.py --pack entity-reference/resource_pack --entity minecraft:chicken --client minecraft:chicken=entity/chicken.entity.json --geometry geometry.chicken.v1.12=models/entity/chicken.geo.json --two-sided 'minecraft:chicken=leg*' >entity-evidence/import.json
           node tests/entity_models_check.mjs --imported >entity-evidence/geometry.log
           PYTHONPATH=. python tests/entity_fixture.py >entity-evidence/server.log 2>&1 &
           pid=$!

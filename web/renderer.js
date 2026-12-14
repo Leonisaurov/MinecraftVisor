@@ -651,16 +651,16 @@ export class Renderer {
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
     gl.bindTexture(gl.TEXTURE_2D,this.atlasTex);
-    this.entityModels.set(id,{vao,vbo,tex,count:mesh.vertices.length/6,bytes:mesh.vertices.byteLength+image.width*image.height*4,radius:mesh.radius});
+    this.entityModels.set(id,{vao,vbo,tex,count:mesh.vertices.length/6,singleCount:mesh.singleCount??mesh.vertices.length/6,twoSidedCount:mesh.twoSidedCount||0,bytes:mesh.vertices.byteLength+image.width*image.height*4,radius:mesh.radius});
     this.entityVersion++;
   }
   entityModelFor(e){return eligibleEntity(e)?this.entityModels.get(e.id)||null:null;}
   entityModelStats(){
     return {models:this.entityModels.size,bytes:[...this.entityModels.values()].reduce((n,m)=>n+m.bytes,0)};
   }
-  drawEntityModels(entities,camera,common,originX,originZ,fwd){
+  drawEntityModels(entities,camera,common,originX,originZ,fwd,twoSided=true){
     const gl=this.gl;
-    if(!entities?.length||!this.entityModels.size)return {draws:0,triangles:0};
+    if(!entities?.length||!this.entityModels.size)return {draws:0,triangles:0,count:0};
     const candidates=[];
     for(const e of entities){
       const m=this.entityModelFor(e);if(!m)continue;
@@ -669,21 +669,29 @@ export class Renderer {
       if(d2>60*60||dx*fwd[0]+dy*fwd[1]+dz*fwd[2]<-m.radius*scale)continue;
       candidates.push({e,m,d2,scale});
     }
-    if(!candidates.length)return {draws:0,triangles:0};
+    if(!candidates.length)return {draws:0,triangles:0,count:0};
     candidates.sort((a,b)=>a.d2-b.d2);
     gl.useProgram(this.entityProg);const u=this.entityLoc;
     gl.uniformMatrix4fv(u.uViewProj,false,common.viewProj);gl.uniform3f(u.uCam,...common.eye);
     gl.uniform3f(u.uFogColor,...common.fogColor);gl.uniform1f(u.uFogNear,common.fogNear);gl.uniform1f(u.uFogFar,common.fogFar);
     gl.uniform1i(u.uTexture,0);
-    let draws=0,triangles=0;
+    let draws=0,triangles=0,count=0;
     for(const {e,m,scale} of candidates.slice(0,128)){
       gl.uniform3f(u.uOffset,e.x-originX,e.y,e.z-originZ);
       gl.uniform2f(u.uYaw,...actorYaw(e.yaw));gl.uniform1f(u.uScale,scale);
       gl.bindTexture(gl.TEXTURE_2D,m.tex);gl.bindVertexArray(m.vao);
-      gl.drawArrays(gl.TRIANGLES,0,m.count);draws++;triangles+=m.count/3;
+      if(!twoSided||!m.twoSidedCount){
+        gl.drawArrays(gl.TRIANGLES,0,m.count);draws++;
+      }else{
+        if(m.singleCount){gl.drawArrays(gl.TRIANGLES,0,m.singleCount);draws++;}
+        gl.disable(gl.CULL_FACE);
+        gl.drawArrays(gl.TRIANGLES,m.singleCount,m.twoSidedCount);draws++;
+        gl.enable(gl.CULL_FACE);
+      }
+      triangles+=m.count/3;count++;
     }
     gl.bindTexture(gl.TEXTURE_2D,this.atlasTex);
-    return {draws,triangles};
+    return {draws,triangles,count};
   }
 
   setLodTile(tile, colors) {
@@ -888,7 +896,7 @@ export class Renderer {
         last.lodRadius===lodRadius && last.nearRadius===nearRadius && last.nearFar===nearFar && last.lodVersion===this.lodVersion && last.lodVegetation===lodVegetation && last.lodSkirts===lodSkirts && last.lodAdaptive===lodAdaptive && last.lodWorldSides===lodWorldSides &&
         last.fc0 === fogColor[0] && last.fc1 === fogColor[1] && last.fc2 === fogColor[2] &&
         last.w === width && last.h === height && last.res === this.resScale &&
-        last.vis === this._visVersion && last.atlas === this._atlasVersion && last.entities===opts.entities && last.entityVersion===this.entityVersion) {
+        last.vis === this._visVersion && last.atlas === this._atlasVersion && last.entities===opts.entities && last.entityVersion===this.entityVersion && last.entityTwoSided===(opts.entityTwoSided!==false)) {
       return this._lastInfo;
     }
     const submitStart = performance.now();
@@ -1108,7 +1116,7 @@ export class Renderer {
       }
     }
 
-    const entityInfo=this.drawEntityModels(opts.entities,camera,common,originX,originZ,fwd);
+    const entityInfo=this.drawEntityModels(opts.entities,camera,common,originX,originZ,fwd,opts.entityTwoSided!==false);
     // cielo al final del pase opaco: con test de profundidad solo rellena los
     // píxeles sin geometría, ahorrando el fill-rate de un pase a pantalla completa
     gl.depthMask(false);
@@ -1170,13 +1178,13 @@ export class Renderer {
     gl.enable(gl.CULL_FACE);
     gl.bindVertexArray(null);
     const info = { visible: visible.length, total: this.chunks.size,
-      drawCalls: drawCalls + lodDraws + entityInfo.draws + 1, entityDraws:entityInfo.draws, entityTriangles:entityInfo.triangles, submittedQuads, lodDraws, lodTriangles, lodSkirtTriangles, lodVegetationTriangles, lodFarTrees, lodWorldSideTriangles, cpuSubmitMs: performance.now() - submitStart };
+      drawCalls: drawCalls + lodDraws + entityInfo.draws + 1, entityDraws:entityInfo.draws, entityCount:entityInfo.count, entityTriangles:entityInfo.triangles, submittedQuads, lodDraws, lodTriangles, lodSkirtTriangles, lodVegetationTriangles, lodFarTrees, lodWorldSideTriangles, cpuSubmitMs: performance.now() - submitStart };
     this._lastDraw = {
       x: camera.x, y: camera.y, z: camera.z, yaw: camera.yaw, pitch: camera.pitch,
       fov, far, fog: fogOn, max: maxChunks, sectionCull, lodRadius,nearRadius,nearFar,lodVersion:this.lodVersion,lodVegetation,lodSkirts,lodAdaptive,lodWorldSides,
       fc0: fogColor[0], fc1: fogColor[1], fc2: fogColor[2],
       w: width, h: height, res: this.resScale,
-      vis: this._visVersion, atlas: this._atlasVersion, entities:opts.entities, entityVersion:this.entityVersion,
+      vis: this._visVersion, atlas: this._atlasVersion, entities:opts.entities, entityVersion:this.entityVersion, entityTwoSided:opts.entityTwoSided!==false,
     };
     this._lastInfo = info;
     return info;

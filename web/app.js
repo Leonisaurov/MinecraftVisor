@@ -152,7 +152,7 @@ async function initRenderer() {
     if(manifest.version!==1||!Array.isArray(manifest.models)||manifest.models.length>64)throw Error('invalid entity manifest');
     for(const model of manifest.models){
       try {
-        const mesh=buildEntityMesh(model.geometry),image=await loadEntityImage(model.texture);
+        const mesh=buildEntityMesh(model.geometry,model.twoSidedBones||[]),image=await loadEntityImage(model.texture);
         state.renderer.setEntityModel(model.id,mesh,image);
       } catch(e){console.warn('Modelo no soportado '+model.id+': '+String(e));}
     }

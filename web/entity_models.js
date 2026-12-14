@@ -26,7 +26,7 @@ const faces=[
   ['up',[[0,1,0],[0,1,1],[1,1,1],[1,1,0]],1],
   ['down',[[0,0,1],[0,0,0],[1,0,0],[1,0,1]],.60],
 ];
-export function buildEntityMesh(g){
+export function buildEntityMesh(g,twoSidedBones=[]){
   const width=g?.description?.texture_width,height=g?.description?.texture_height;
   if(!Number.isFinite(width)||!Number.isFinite(height)||width<=0||height<=0||
      !Array.isArray(g.bones)||g.bones.length>256)throw Error('invalid entity geometry');
@@ -45,9 +45,11 @@ export function buildEntityMesh(g){
     if(b.parent){const parent=byName.get(b.parent);if(!parent)throw Error('missing parent');path=path.concat(chain(parent,seen));}
     seen.delete(b.name);chains.set(b.name,path);return path;
   }
-  const vertices=[];let radius=0,cubes=0;
+  if(!Array.isArray(twoSidedBones)||twoSidedBones.length>256||twoSidedBones.some(p=>typeof p!=='string'||!p.length||p.slice(0,-1).includes('*')))throw Error('invalid two-sided bone patterns');
+  const vertices=[],doubleSided=[];let radius=0,cubes=0;
   for(const b of g.bones){
     const bones=chain(b);
+    const target=twoSidedBones.some(p=>p.endsWith('*')?b.name.startsWith(p.slice(0,-1)):b.name===p)?doubleSided:vertices;
     for(const c of b.cubes||[]){
       if(++cubes>2048||!vec(c.origin,3)||!vec(c.size,3)||c.size.some(v=>v<0)||
         !vec(c.rotation??zero,3)||c.pivot&&!vec(c.pivot,3))throw Error('invalid entity cube');
@@ -72,13 +74,13 @@ export function buildEntityMesh(g){
         });
         for(const k of [0,1,2,0,2,3]){
           const t=tex[mirror?3-k:k];
-          vertices.push(...points[k],t[0]/width,t[1]/height,shade);
+          target.push(...points[k],t[0]/width,t[1]/height,shade);
         }
       }
     }
   }
-  if(!vertices.length)throw Error('empty entity model');
-  return {vertices:new Float32Array(vertices),radius,cubes,width,height};
+  if(!vertices.length&&!doubleSided.length)throw Error('empty entity model');
+  return {vertices:new Float32Array(vertices.concat(doubleSided)),singleCount:vertices.length/6,twoSidedCount:doubleSided.length/6,radius,cubes,width,height};
 }
 export function loadEntityImage(src){
   if(typeof src!=='string'||!src.startsWith('data:image/png;base64,')||src.length>4*1024*1024)

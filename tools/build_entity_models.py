@@ -7,12 +7,12 @@ try:
 except ImportError:
     from build_biome_colors import read_json
 
-def build(pack,requested,client_paths=None,geometry_paths=None):
+def build(pack,requested,client_paths=None,geometry_paths=None,two_sided=None):
     pack=Path(pack).resolve()
     wanted=set(requested)
     if not wanted or len(wanted)>64:raise ValueError("select 1..64 entities")
     entities={};geometries={}
-    client_paths=client_paths or {};geometry_paths=geometry_paths or {}
+    client_paths=client_paths or {};geometry_paths=geometry_paths or {};two_sided=two_sided or {}
     def selected(mapping,name,path):
         return name not in mapping or (pack/mapping[name]).resolve()==path.resolve()
     for p in sorted((pack/"entity").rglob("*.json")):
@@ -43,7 +43,7 @@ def build(pack,requested,client_paths=None,geometry_paths=None):
                     raise ValueError("texture aspect does not match geometry")
                 b=io.BytesIO();image.convert("RGBA").save(b,format="PNG")
             if len(b.getvalue())>2*1024*1024:raise ValueError("texture too large")
-            models.append({"id":name,"geometry":g,"texture":"data:image/png;base64,"+base64.b64encode(b.getvalue()).decode("ascii")})
+            models.append({"id":name,"geometry":g,"twoSidedBones":two_sided.get(name,[]),"texture":"data:image/png;base64,"+base64.b64encode(b.getvalue()).decode("ascii")})
         except (KeyError,ValueError,TypeError,OSError) as e:skipped.append({"id":name,"reason":str(e)})
     return {"version":1,"models":models},skipped
 
@@ -52,7 +52,13 @@ def main():
     p.add_argument("--entity",action="append",required=True);p.add_argument("--out",type=Path,default=Path("web/assets/entity-models.json"))
     p.add_argument('--client',action='append',default=[],help='entity ID=relative client file')
     p.add_argument('--geometry',action='append',default=[],help='geometry ID=relative model file')
-    a=p.parse_args();data,skipped=build(a.pack,a.entity,dict(x.split('=',1) for x in a.client),dict(x.split('=',1) for x in a.geometry))
+    p.add_argument('--two-sided',action='append',default=[],help='entity ID=bone name or prefix*')
+    a=p.parse_args();two_sided={}
+    for value in a.two_sided:
+        name,pattern=value.split('=',1)
+        if not pattern or '*' in pattern[:-1]:raise SystemExit('invalid bone pattern')
+        two_sided.setdefault(name,[]).append(pattern)
+    data,skipped=build(a.pack,a.entity,dict(x.split('=',1) for x in a.client),dict(x.split('=',1) for x in a.geometry),two_sided)
     if not data["models"]:raise SystemExit(json.dumps({"models":0,"skipped":skipped}))
     a.out.parent.mkdir(parents=True,exist_ok=True);a.out.write_text(json.dumps(data,separators=(",",":"))+"\n")
     print(json.dumps({"models":[{"id":m["id"],"geometry":m["geometry"]["description"]["identifier"]} for m in data["models"]],"skipped":skipped},indent=2))

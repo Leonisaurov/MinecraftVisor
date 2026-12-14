@@ -15,6 +15,18 @@ with sync_playwright() as pw:
         p=out/("entity-"+name+".png");p.write_bytes(base64.b64decode(page.evaluate("__visor.capture()").split(",",1)[1]))
         return Image.open(p).convert("RGB"),page.evaluate("__visor.stats()")
     on,stats=snap("on")
+    # Keep the same model, pose, camera and texture, change only face culling.
+    one=page.evaluate("""() => {
+      const s=__visor.state,r=s.renderer,prev=r.resScale;r.resScale=1;
+      r.render(s.cam,{far:s.radius*16+40,fov:s.fov,fog:s.fog,maxChunks:s.maxChunks,
+        entities:s.entities,force:true,entityTwoSided:false});
+      const img=r.canvas.toDataURL('image/png');r.resScale=prev;return img;
+    }""")
+    (out/"entity-single-sided.png").write_bytes(base64.b64decode(one.split(",",1)[1]))
+    single=Image.open(out/"entity-single-sided.png").convert("RGB")
+    def feet(image):
+        return sum(r>100 and g>80 and r>b*1.4 and g>b*1.3 for r,g,b in image.crop((250,335,400,385)).getdata())
+    front_feet_before,front_feet_after=feet(single),feet(on)
     # Fourth actor is behind the wall. Removing just that actor must leave the
     # image identical: this validates GPU depth, not a label visibility heuristic.
     page.evaluate("""() => {window.__savedActors=__visor.state.entities;__visor.state.entities=__savedActors.slice(0,3);}""")
@@ -27,8 +39,8 @@ with sync_playwright() as pw:
     restored,_=snap("restored")
     delta=sum(p!=(0,0,0) for p in ImageChops.difference(on,off).getdata())
     restore=sum(p!=(0,0,0) for p in ImageChops.difference(on,restored).getdata())
-    report={"stats":stats,"changed_pixels":delta,"occluded_actor_pixel_difference":occlusion,"restored_pixel_difference":restore,"errors":errors,"source":"Mojang/bedrock-samples@8f675ac1018d3c170a8cc1027421275c7867ad2b","fixture":"synthetic actors, original geometry and texture"}
+    report={"stats":stats,"changed_pixels":delta,"front_feet_pixels_before":front_feet_before,"front_feet_pixels_after":front_feet_after,"occluded_actor_pixel_difference":occlusion,"restored_pixel_difference":restore,"errors":errors,"source":"Mojang/bedrock-samples@8f675ac1018d3c170a8cc1027421275c7867ad2b","fixture":"synthetic actors, original geometry and texture"}
     (out/"entity.json").write_text(json.dumps(report,indent=2))
-    assert stats["entityModels"]["models"]==1 and stats["render"]["entityDraws"]==4 and stats["render"]["entityTriangles"]==4*8*12
-    assert delta>500 and occlusion==0 and restore==0 and not errors,report
+    assert stats["entityModels"]["models"]==1 and stats["render"]["entityCount"]==4 and stats["render"]["entityDraws"]==8 and stats["render"]["entityTriangles"]==4*8*12
+    assert delta>500 and front_feet_after>front_feet_before+10 and occlusion==0 and restore==0 and not errors,report
     browser.close()

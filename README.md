@@ -305,3 +305,5 @@ python tools/build_entity_models.py --pack /ruta/resource_pack --entity minecraf
 Recarga el visor. La opción Entidades controla modelos 3D disponibles y marcadores 2D para los demás. Se admite la pose estática base de geometrías modernas por huesos/cubos, con textura default; no las animaciones, Molang, bebés, equipo ni todas las variantes. Los estados no compatibles permanecen como marcadores. El manifest inicial está vacío; los modelos y texturas se importan localmente, no se descargan automáticamente durante el uso.
 
 Para packs con varias definiciones del mismo ID, utiliza `--client minecraft:chicken=entity/chicken.entity.json` y, si hay varias geometrías con el mismo identificador, `--geometry geometry.chicken.v1.12=models/entity/chicken.geo.json`. No se elige una versión arbitrariamente.
+
+Para materiales de recorte de doble cara, indica huesos con `--two-sided 'minecraft:chicken=leg*'`. Se conserva el culling normal en el resto del modelo. La asignación de materiales mediante render controllers aún no es automática.
