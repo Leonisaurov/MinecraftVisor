@@ -650,6 +650,38 @@ send({type:'halo',cx:81,cz:0,dim:0,gen:4,halo:edge.halo});
 const remoteRepair=await rawMsg();
 ok(remoteRepair.remesh && remoteRepair.solid.quads===5,'remote halo repairs border with correct palette');
 send({type:'clear',gen:5});
+// Explicit depths must not collapse to a single palette identity.
+chunkPayload={sections:[section(0,[B('air'),B('water',{liquid_depth:0}),
+  B('water',{liquid_depth:7}),B('flowing_water',{liquid_depth:8})],[[2,0,2,1],[3,0,2,2],[8,0,8,3]])]};
+send({type:'load',cx:90,cz:0,dim:0,key:'0:90,0',gen:5,requestId:301});
+const flow=await nextMsg();
+const fv=new Uint32Array(flow.liquid.vertices), tops=new Map();
+for(let i=0;i<fv.length;i+=3){
+  const p=fv[i], x=((p&511)-16)/16, y=(((p>>>18)&8191)-1024)/16, z=(((p>>>9)&511)-16)/16;
+  if(y>0) {const k=x+','+z; if(!tops.has(k))tops.set(k,new Set()); tops.get(k).add(y);}
+}
+ok(tops.get('2,2')?.has(14/16),'source depth 0 height');
+ok(tops.get('4,2')?.has(2/16),'depth 7 shallow height');
+ok(tops.get('3,2')?.size===1 && tops.get('3,2')?.has(8/16),'shared fluid edge matches from both sides');
+ok(tops.get('8,8')?.has(1),'falling depth 8 is full');
+// Stair complements: straight two quarters, inner one, outer three.
+const sp=section(0,[B('air'),B('oak_stairs',{weirdo_direction:0}),
+  B('oak_stairs',{weirdo_direction:0,corner:'inner_left'}),
+  B('oak_stairs',{weirdo_direction:0,corner:'outer_left'}),
+  B('oak_stairs',{weirdo_direction:0,upside_down_bit:1})],
+  [[1,0,1,1],[5,0,5,2],[9,0,9,3],[13,0,13,4]]);
+const sw=section(0,[B('air'),B('water')],[[1,0,1,1],[5,0,5,1],[9,0,9,1],[13,0,13,1]]);
+chunkPayload={sections:[{...sp,storages:[sp,sw]}]};
+send({type:'load',cx:100,cz:0,dim:0,key:'0:100,0',gen:5,requestId:302});
+const stairsWet=await nextMsg();
+ok(stairsWet.unsupportedLayers===0 && stairsWet.liquid.quads===24,'stair complements: straight 6, inner 3, outer 9, upside down 6');
+const sv=new Uint32Array(stairsWet.liquid.vertices);
+for(let i=0;i<sv.length;i+=3){
+  const p=sv[i], x=((p&511)-16)/16, y=(((p>>>18)&8191)-1024)/16, z=(((p>>>9)&511)-16)/16;
+  if(x>=1&&x<=2&&z>=1&&z<=2)ok(x<=1.5&&y>=.5,'straight stair water remains in free upper half');
+  if(x>=13&&x<=14&&z>=13&&z<=14)ok(x<=13.5&&y<=.5,'inverted stair water remains in free lower half');
+}
+send({type:'clear',gen:6});
 
 // ---------------------------------------------------------------- resultado
 if (fails.length) {

@@ -49,7 +49,13 @@ function trimChunks() {
   // and make its neighbors' geometry depend on LRU ordering.
   for(const key of chunks.keys()) {
     if(chunks.size<=MAX_CHUNKS) break;
-    if(!active.has(key)) chunks.delete(key);
+    if(!active.has(key)) {
+      const ch=chunks.get(key);
+      let needed=false;
+      for(let dx=-1;dx<=1;dx++) for(let dz=-1;dz<=1;dz++)
+        if(active.has(chunkKey(ch.dim,ch.cx+dx,ch.cz+dz))) needed=true;
+      if(!needed) chunks.delete(key);
+    }
   }
   // Prefer to retain any halo referenced by a currently active coordinate.
   for(const [key,h] of halos) {
@@ -497,6 +503,7 @@ function decodeChunk(msg) {
   const keys = ['air'];
   const shapes = [null];
   const axes = [0];
+  const liquidHeights = [16]; // fixed-point sixteenths; state-less procedural water remains full
   const full = [0]; // 1 = cubo opaco completo (para el grafo de visibilidad)
   const cover = [0]; // máscara de caras tapadas por completo
   const cat = [0]; // categoría de conexión (valla, muro, panel...)
@@ -519,8 +526,10 @@ function decodeChunk(msg) {
         const nm = palette[i].name || 'minecraft:air';
         const shape = shapeOf(nm, palette[i].states);
         const orient = axisOf(nm, palette[i].states);
+        const depth = /^(minecraft:)?(water|flowing_water|lava|flowing_lava|bubble_column)$/.test(nm)
+          ? stateNum(palette[i].states || {},'liquid_depth','minecraft:liquid_depth') : -1;
         const cacheKey = nm + '#' + (shape ? shape.key : '') + '#' + orient +
-          '#' + variantKey(nm, palette[i].states);
+          '#' + variantKey(nm, palette[i].states) + '#' + depth;
         let idx = nameIndex.get(cacheKey);
         if (idx === undefined) {
           idx = names.length;
@@ -530,6 +539,7 @@ function decodeChunk(msg) {
           nameIndex.set(cacheKey, idx);
           shapes[idx] = shape;
           axes[idx] = orient;
+          liquidHeights[idx] = depth >= 0 && depth < 8 ? Math.max(1,Math.round((8-depth)*16/9)) : 16;
           const info = appearance(nm, palette[i].states);
           infos[idx] = info;
           full[idx] = info.opaque && !shape ? 1 : 0;
@@ -598,7 +608,7 @@ function decodeChunk(msg) {
       tintPacked[i * 3 + f] = r | (g << 8) | (b << 16);
     }
   }
-  return { cx: msg.cx, cz: msg.cz, dim: msg.dim | 0, names, keys, codes, occupied, overlays, tiles, tints, tintPacked, shapes, axes, full, cover, cat, cut };
+  return { cx: msg.cx, cz: msg.cz, dim: msg.dim | 0, names, keys, codes, occupied, overlays, tiles, tints, tintPacked, shapes, axes, full, cover, cat, cut, liquidHeights };
 }
 
 function chunkKey(dim, cx, cz) { return dim + ':' + cx + ',' + cz; }
@@ -619,7 +629,7 @@ function makeReadCtx(ch) {
   }
   // Palettes belong to their chunk. Translate neighbor codes into a temporary
   // context namespace; keep the compact 16-bit on-disk/cache representation.
-  const fields = ['full', 'cover', 'cat', 'shapes', 'keys'];
+  const fields = ['full', 'cover', 'cat', 'shapes', 'keys', 'liquidHeights'];
   const meta = Object.fromEntries(fields.map(f => [f, Array.from(ch[f])]));
   const offsets = nbr.map(t => {
     if (!t || t === ch) return 0;
@@ -862,9 +872,24 @@ function faceHidden(ctx, ncode, group, f) {
   return (ctx.cover[ncode & 0xFFFF] & (1 << FACE_OPPOSITE[f])) !== 0;
 }
 
+// A common corner samples the same four world cells from either side of
+// a shared edge. Quantized heights are an initial approximation of Bedrock.
+function liquidCornerHeight(ctx,x,y,z,group) {
+  let sum=0,count=0;
+  for(let dx=-1;dx<=0;dx++) for(let dz=-1;dz<=0;dz++) {
+    const c=ctx.at(x+dx,y,z+dz);
+    if((c>>>16)!==group) continue;
+    if((ctx.at(x+dx,y+1,z+dz)>>>16)===group) return 16;
+    sum+=ctx.liquidHeights[c&65535] || 16;
+    count++;
+  }
+  return count ? Math.round(sum/count) : 16;
+}
+
 function emitCube(ctx, mesh, x, y, z, idx, group, orient = 0) {
   const at = ctx.at, tiles = ctx.tiles, tintPacked = ctx.tintPacked;
   const bx16 = x * 16, wy16 = (y + 64) * 16, bz16 = z * 16;
+  let packedHeights=0;
   for (let f = 0; f < 6; f++) {
     const face = FACES[f];
     const axis = face.axis;
@@ -892,7 +917,17 @@ function emitCube(ctx, mesh, x, y, z, idx, group, orient = 0) {
       const ac = AO_SCRATCH[packed & 15];
       const ao = (a1 && a2) ? 0 : 3 - (a1 + a2 + ac);
       const o = f * 12 + c * 3;
-      mesh.vertexP(bx16 + FACE_OFF[o], wy16 + FACE_OFF[o + 1], bz16 + FACE_OFF[o + 2],
+      let height=FACE_OFF[o+1];
+      if(height) {
+        const dx=FACE_OFF[o]>>4, dz=FACE_OFF[o+2]>>4;
+        const shift=(dx+2*dz)*5;
+        height=(packedHeights>>>shift)&31;
+        if(!height) {
+          height=liquidCornerHeight(ctx,x+dx,y,z+dz,group);
+          packedHeights|=height<<shift;
+        }
+      }
+      mesh.vertexP(bx16 + FACE_OFF[o], wy16 + height, bz16 + FACE_OFF[o + 2],
         tile | FACE_UV[f * 4 + c] | (FACE_SHADE[f * 4 + ao] << 20), color);
     }
   }
@@ -1018,6 +1053,29 @@ function emitSlabLiquid(ctx, mesh, x, y, z, idx, group, shape) {
     const n = ctx.at(x + nx, y + ny, z + nz);
     if (n && faceHidden(ctx, n, group, f)) continue;
     emitFaceQuad(ctx, mesh, x, y, z, idx, group, f, b0, b1);
+  }
+}
+
+// Complement of the same 2x2x2 occupancy used by the stair emitter.
+// Only faces on the outer block boundary are visible; the water/stair
+// interface and interfaces between free quarters must not be emitted.
+function emitStairLiquid(ctx,mesh,x,y,z,idx,group,shape) {
+  const up=shape.k==='stairs_top', corner=shape.corner||'none', d=shape.dir;
+  const other=corner.includes('left') ? LEFT_OF[d] : RIGHT_OF[d];
+  const high=(side,qx,qz)=>side===0?qx===1:side===1?qx===0:side===2?qz===1:qz===0;
+  const qy=up?0:1;
+  for(let qx=0;qx<2;qx++) for(let qz=0;qz<2;qz++) {
+    const a=high(d,qx,qz), b=high(other,qx,qz);
+    const occupied=corner.startsWith('inner')?a||b:corner.startsWith('outer')?a&&b:a;
+    if(occupied) continue;
+    const q=[qx,qy,qz], b0=q.map(v=>v/2), b1=q.map(v=>(v+1)/2);
+    for(let f=0;f<6;f++) {
+      const face=FACES[f], axis=face.axis, sign=face.sign;
+      if(q[axis] !== (sign>0?1:0)) continue;
+      const n=ctx.at(x+(axis===0?sign:0),y+(axis===1?sign:0),z+(axis===2?sign:0));
+      if(n && faceHidden(ctx,n,group,f)) continue;
+      emitFaceQuad(ctx,mesh,x,y,z,idx,group,f,b0,b1);
+    }
   }
 }
 
@@ -2238,6 +2296,9 @@ function meshChunk(ch, genId, requestId, remesh=false) {
         if ((group === G_WATER || group === G_LAVA) &&
             (shape?.k === 'slab_bottom' || shape?.k === 'slab_top')) {
           emitSlabLiquid(ctx, liquid, pos & 15, baseY + (pos >> 8), (pos >> 4) & 15, idx, group, shape);
+        } else if ((group===G_WATER||group===G_LAVA) &&
+            (shape?.k==='stairs_bottom'||shape?.k==='stairs_top')) {
+          emitStairLiquid(ctx,liquid,pos&15,baseY+(pos>>8),(pos>>4)&15,idx,group,shape);
         } else unsupportedLayers++;
       }
     }

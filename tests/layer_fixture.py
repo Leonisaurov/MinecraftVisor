@@ -26,8 +26,9 @@ class Fixture:
             return None
         floor=[(i,0,j,1) for i in range(16) for j in range(16)]
         primary=make_storage([block('air'),block('stone'),block('oak_slab',vertical_half='bottom'),
-            block('oak_slab',vertical_half='top'),block('oak_fence')],floor+[(5,1,6,2),(8,1,6,3),(11,1,6,4)])
-        secondary=make_storage([block('air'),block('water')],[(5,1,6,1),(8,1,6,1),(11,1,6,1),(8,1,9,1)])
+            block('oak_slab',vertical_half='top'),block('oak_fence'),block('oak_stairs',weirdo_direction=0),
+            block('water',liquid_depth=0),block('flowing_water',liquid_depth=7)],floor+[(5,1,6,2),(8,1,6,3),(11,1,6,4),(5,1,9,5),(10,1,9,6),(11,1,9,7)])
+        secondary=make_storage([block('air'),block('water')],[(5,1,6,1),(8,1,6,1),(11,1,6,1),(8,1,9,1),(5,1,9,1)])
         return {'x':x,'z':z,'dim':dim,'sections':[serialize_storages(0,[primary,secondary],lambda x:x)]}
 
     def entities(self,dim=None): return []

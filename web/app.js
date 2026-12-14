@@ -365,6 +365,7 @@ function ensureWorker() {
     worker.onmessage = (event) => onWorkerMessage(event.data);
     worker.onerror = (err) => toast('Error del worker: ' + (err.message || err));
     state.workers.push(worker);
+    worker.postMessage({type:'clear',gen:state.gen});
   }
 }
 
