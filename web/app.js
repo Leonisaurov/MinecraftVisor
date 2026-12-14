@@ -1,4 +1,5 @@
 import { buildEntityMesh, loadEntityImage } from './entity_models.js';
+import { compileRotationClip } from './entity_pose.js';
 // MinecraftVisor · aplicación web
 import { Renderer } from './renderer.js';
 import { LodStream, atlasColors } from './lod.js';
@@ -34,7 +35,7 @@ const state = {
   inflight: 0,
   gen: 0,
   entities: [],
-  entityFetch:0,
+  entityFetch:0, entityPreviewStart:null,
   biomeProbe:null, biomeKey:'', biomeNext:0,
   showEntities: true,
   fog: true,
@@ -152,11 +153,14 @@ async function initRenderer() {
     if(manifest.version!==1||!Array.isArray(manifest.models)||manifest.models.length>64)throw Error('invalid entity manifest');
     for(const model of manifest.models){
       try {
-        const mesh=buildEntityMesh(model.geometry,model.twoSidedBones||[]),image=await loadEntityImage(model.texture);
-        state.renderer.setEntityModel(model.id,mesh,image);
+        let clip=null;
+        if(model.previewAnimation)try{clip=compileRotationClip(model.previewAnimation.data,model.geometry.bones.map(b=>b.name));}catch(e){console.warn('Animación no soportada '+model.id+': '+String(e));}
+        const mesh=buildEntityMesh(model.geometry,model.twoSidedBones||[],!!clip),image=await loadEntityImage(model.texture);
+        state.renderer.setEntityModel(model.id,mesh,image,clip);
       } catch(e){console.warn('Modelo no soportado '+model.id+': '+String(e));}
     }
   }catch(e){console.warn('Modelos de entidades no disponibles:',String(e));}
+  $('entity-preview').disabled=state.renderer.entityModelStats().animatedModels===0;
   const colors=atlasColors(state.atlasImage,atlasMeta(),appearance);
   state.lod=new LodStream(state.renderer,colors);
   state.resScale = state.renderer.resScale;
@@ -598,7 +602,7 @@ function renderOpts(force = false) {
   const lodRadius=state.status?.lod&&state.dim===0&&state.lodRadius>state.radius?state.lodRadius:0;
   const far = lodRadius ? lodRadius*16+40 : nearFar;
   const fogColor = [0.62, 0.78, 0.95];
-  return { fov: state.fov, far, nearFar, lodRadius, nearRadius:state.radius, fogColor, fog: state.fog, maxChunks: state.maxChunks, entities:state.showEntities?state.entities:null, force };
+  return { fov: state.fov, far, nearFar, lodRadius, nearRadius:state.radius, fogColor, fog: state.fog, maxChunks: state.maxChunks, entities:state.showEntities?state.entities:null, entityPreview:state.entityPreviewStart===null?null:(performance.now()-state.entityPreviewStart)/1000, force };
 }
 
 // Captura en el mismo tick que el render: no hace falta preserveDrawingBuffer.
@@ -1033,6 +1037,7 @@ function resetSettings() {
   state.invertY = false;
   state.smooth = true;
   state.showEntities = true;
+  state.entityPreviewStart=null;$('entity-preview').checked=false;
   state.fog = true;
   if(state.lighting||state.biomeTint){state.lighting=false;state.biomeTint=false;resetChunks();}
   state.animateTextures=false;state.renderer?.stopAnimations();
@@ -1258,6 +1263,7 @@ function bindViewerUI() {
   });
   $('invert-y').addEventListener('change', (e) => { state.invertY = e.target.checked; saveSettings(); });
   $('show-entities').addEventListener('change', (e) => { state.showEntities = e.target.checked; saveSettings(); });
+  $('entity-preview').addEventListener('change',e=>{state.entityPreviewStart=e.target.checked?performance.now():null;});
   $('btn-snap').addEventListener('click', () => {
     const url = captureView();
     if (!url) return;

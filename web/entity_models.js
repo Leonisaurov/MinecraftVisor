@@ -26,7 +26,7 @@ const faces=[
   ['up',[[0,1,0],[0,1,1],[1,1,1],[1,1,0]],1],
   ['down',[[0,0,1],[0,0,0],[1,0,0],[1,0,1]],.60],
 ];
-export function buildEntityMesh(g,twoSidedBones=[]){
+export function buildEntityMesh(g,twoSidedBones=[],withRig=false){
   const width=g?.description?.texture_width,height=g?.description?.texture_height;
   if(!Number.isFinite(width)||!Number.isFinite(height)||width<=0||height<=0||
      !Array.isArray(g.bones)||g.bones.length>256)throw Error('invalid entity geometry');
@@ -46,10 +46,13 @@ export function buildEntityMesh(g,twoSidedBones=[]){
     seen.delete(b.name);chains.set(b.name,path);return path;
   }
   if(!Array.isArray(twoSidedBones)||twoSidedBones.length>256||twoSidedBones.some(p=>typeof p!=='string'||!p.length||p.slice(0,-1).includes('*')))throw Error('invalid two-sided bone patterns');
-  const vertices=[],doubleSided=[];let radius=0,cubes=0;
+  const vertices=[],doubleSided=[],rest=[],restDouble=[],boneIds=[],boneIdsDouble=[];
+  const ids=new Map(g.bones.map((b,i)=>[b.name,i]));
+  let radius=0,rigRadius=0,cubes=0;
   for(const b of g.bones){
     const bones=chain(b);
-    const target=twoSidedBones.some(p=>p.endsWith('*')?b.name.startsWith(p.slice(0,-1)):b.name===p)?doubleSided:vertices;
+    const two=twoSidedBones.some(p=>p.endsWith('*')?b.name.startsWith(p.slice(0,-1)):b.name===p);
+    const target=two?doubleSided:vertices,rawTarget=two?restDouble:rest,idTarget=two?boneIdsDouble:boneIds;
     for(const c of b.cubes||[]){
       if(++cubes>2048||!vec(c.origin,3)||!vec(c.size,3)||c.size.some(v=>v<0)||
         !vec(c.rotation??zero,3)||c.pivot&&!vec(c.pivot,3))throw Error('invalid entity cube');
@@ -66,21 +69,29 @@ export function buildEntityMesh(g,twoSidedBones=[]){
         if(!vec(rect,4))throw Error('unsupported per-face UV');
         const [u,v,w,h]=rect;
         const tex=[[u,v],[u,v+h],[u+w,v+h],[u+w,v]];
+        const rawPoints=[];
         const points=corners.map(corner=>{
           let p=corner.map((t,i)=>c.origin[i]-inf+t*(c.size[i]+2*inf));
           p=rotateAround(p,pivot,c.rotation??zero);
+          if(withRig){rawPoints.push(p);rigRadius=Math.max(rigRadius,(Math.hypot(...p)+bones.reduce((n,b)=>n+2*Math.hypot(...(b.pivot??zero)),0))/16);}
           for(const bone of bones)p=rotateAround(p,bone.pivot??zero,bone.rotation??zero);
           p=p.map(v=>v/16);radius=Math.max(radius,Math.hypot(...p));return p;
         });
         for(const k of [0,1,2,0,2,3]){
           const t=tex[mirror?3-k:k];
           target.push(...points[k],t[0]/width,t[1]/height,shade);
+          if(withRig){rawTarget.push(...rawPoints[k]);idTarget.push(ids.get(b.name));}
         }
       }
     }
   }
   if(!vertices.length&&!doubleSided.length)throw Error('empty entity model');
-  return {vertices:new Float32Array(vertices.concat(doubleSided)),singleCount:vertices.length/6,twoSidedCount:doubleSided.length/6,radius,cubes,width,height};
+  const mesh={vertices:new Float32Array(vertices.concat(doubleSided)),singleCount:vertices.length/6,twoSidedCount:doubleSided.length/6,radius,cubes,width,height};
+  if(withRig&&g.bones.length<=64&&mesh.vertices.length/6<=8192){
+    mesh.rig={bones:g.bones.map(b=>({name:b.name,pivot:b.pivot??zero,rotation:b.rotation??zero,chain:chain(b).map(p=>ids.get(p.name))})),
+      positions:new Float32Array(rest.concat(restDouble)),indices:new Uint8Array(boneIds.concat(boneIdsDouble)),radius:rigRadius};
+  }
+  return mesh;
 }
 export function loadEntityImage(src){
   if(typeof src!=='string'||!src.startsWith('data:image/png;base64,')||src.length>4*1024*1024)
@@ -93,4 +104,28 @@ export const ENTITY_INSTANCE_FLOATS=6, MAX_ENTITY_INSTANCES=128;
 export function packActorInstance(out,index,e,originX,originZ,scale){
   const [c,s]=actorYaw(e.yaw);
   out.set([e.x-originX,e.y,e.z-originZ,c,s,scale],index*ENTITY_INSTANCE_FLOATS);
+}
+
+// Rigid skeletal deformation in model space. Build affine transforms once per
+// bone, then update only positions; UV and shade remain unchanged.
+export function poseEntityMesh(mesh,rotations,out){
+  const rig=mesh.rig;
+  if(!rig||out.length!==mesh.vertices.length)throw Error('invalid entity rig');
+  const transforms=rig.bones.map(b=>{
+    function point(p){
+      for(const i of b.chain){
+        const parent=rig.bones[i],delta=rotations[parent.name]??zero;
+        p=rotateAround(p,parent.pivot,parent.rotation.map((v,j)=>v+delta[j]));
+      }
+      return p.map(v=>v/16);
+    }
+    const o=point(zero),x=point([1,0,0]),y=point([0,1,0]),z=point([0,0,1]);
+    return [o,x.map((v,i)=>v-o[i]),y.map((v,i)=>v-o[i]),z.map((v,i)=>v-o[i])];
+  });
+  for(let i=0;i<rig.indices.length;i++){
+    const [o,x,y,z]=transforms[rig.indices[i]],j=i*3,k=i*6;
+    const a=rig.positions[j],b=rig.positions[j+1],c=rig.positions[j+2];
+    for(let t=0;t<3;t++)out[k+t]=o[t]+a*x[t]+b*y[t]+c*z[t];
+  }
+  return out;
 }

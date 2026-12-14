@@ -1,4 +1,4 @@
-import { actorYaw, eligibleEntity, packActorInstance, ENTITY_INSTANCE_FLOATS, MAX_ENTITY_INSTANCES } from './entity_models.js';
+import { actorYaw, eligibleEntity, packActorInstance, poseEntityMesh, ENTITY_INSTANCE_FLOATS, MAX_ENTITY_INSTANCES } from './entity_models.js';
 import { AtlasAnimator } from './atlas_animation.js';
 import { buildLodMesh, lodRuns, lodIndices, lodSkirtRuns, lodMask, lodCube, buildLodVegetation, lodTreeTier, TREE_STRIDE, worldLodRuns } from './lod.js';
 // Renderer WebGL2: mallas de chunks, cielo degradado, niebla y cámara.
@@ -629,7 +629,7 @@ export class Renderer {
     this._visVersion++;
   }
 
-  setEntityModel(id,mesh,image){
+  setEntityModel(id,mesh,image,clip=null){
     if(typeof id!=='string'||!mesh.vertices?.length||mesh.vertices.length%18||
        image.width<1||image.height<1||image.width>2048||image.height>2048)throw Error('invalid entity mesh/texture');
     const gl=this.gl;
@@ -641,7 +641,8 @@ export class Renderer {
     const old=this.entityModels.get(id);
     if(old){gl.deleteVertexArray(old.vao);gl.deleteBuffer(old.vbo);gl.deleteTexture(old.tex);}
     const vao=gl.createVertexArray(),vbo=gl.createBuffer(),tex=gl.createTexture();
-    gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,vbo);gl.bufferData(gl.ARRAY_BUFFER,mesh.vertices,gl.STATIC_DRAW);
+    const animated=!!(clip&&mesh.rig);
+    gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,vbo);gl.bufferData(gl.ARRAY_BUFFER,mesh.vertices,animated?gl.DYNAMIC_DRAW:gl.STATIC_DRAW);
     for(const [index,size,offset] of [[0,3,0],[1,2,12],[2,1,20]]){
       gl.enableVertexAttribArray(index);gl.vertexAttribPointer(index,size,gl.FLOAT,false,24,offset);
     }
@@ -659,12 +660,25 @@ export class Renderer {
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
     gl.bindTexture(gl.TEXTURE_2D,this.atlasTex);
-    this.entityModels.set(id,{vao,vbo,tex,count:mesh.vertices.length/6,singleCount:mesh.singleCount??mesh.vertices.length/6,twoSidedCount:mesh.twoSidedCount||0,bytes:mesh.vertices.byteLength+image.width*image.height*4,radius:mesh.radius});
+    this.entityModels.set(id,{vao,vbo,tex,count:mesh.vertices.length/6,singleCount:mesh.singleCount??mesh.vertices.length/6,twoSidedCount:mesh.twoSidedCount||0,bytes:mesh.vertices.byteLength+image.width*image.height*4,radius:animated?Math.max(mesh.radius,mesh.rig.radius):mesh.radius,clip:animated?clip:null,mesh:animated?mesh:null,pose:animated?mesh.vertices.slice():null,phase:null});
     this.entityVersion++;
+  }
+  updateEntityPreview(value){
+    // Explicit preview only. A missing value restores the exact bind mesh.
+    const phase=Number.isFinite(value)?Math.floor(Math.max(0,Math.min(value,1e6))*20+1e-7)/20:null;
+    let updates=0;
+    for(const m of this.entityModels.values()){
+      if(!m.clip||m.phase===phase)continue;
+      const vertices=phase===null?m.mesh.vertices:poseEntityMesh(m.mesh,m.clip.sample(phase),m.pose);
+      this.gl.bindBuffer(this.gl.ARRAY_BUFFER,m.vbo);this.gl.bufferSubData(this.gl.ARRAY_BUFFER,0,vertices);
+      m.phase=phase;updates++;
+    }
+    if(updates)this.entityVersion++;
+    return updates;
   }
   entityModelFor(e){return eligibleEntity(e)?this.entityModels.get(e.id)||null:null;}
   entityModelStats(){
-    return {models:this.entityModels.size,bytes:[...this.entityModels.values()].reduce((n,m)=>n+m.bytes,0),instanceBufferBytes:this.entityInstanceVbo?this.entityInstanceData.byteLength:0};
+    return {models:this.entityModels.size,bytes:[...this.entityModels.values()].reduce((n,m)=>n+m.bytes,0),instanceBufferBytes:this.entityInstanceVbo?this.entityInstanceData.byteLength:0,animatedModels:[...this.entityModels.values()].filter(m=>m.clip).length,previewModels:[...this.entityModels.values()].filter(m=>m.phase!==null).length};
   }
   drawEntityModels(entities,camera,common,originX,originZ,fwd,twoSided=true,instanced=true){
     const gl=this.gl;
@@ -892,6 +906,7 @@ export class Renderer {
 
   render(camera, opts = {}) {
     const gl = this.gl;
+    this.updateEntityPreview(opts.entities?.length?opts.entityPreview:null);
     const { width, height } = this.resize();
     const fogColor = opts.fogColor || [0.62, 0.78, 0.95];
     const far = opts.far || 256;

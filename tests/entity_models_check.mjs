@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import {buildEntityMesh,rotateAround,actorYaw,eligibleEntity} from '../web/entity_models.js';
+import {buildEntityMesh,rotateAround,actorYaw,eligibleEntity,poseEntityMesh} from '../web/entity_models.js';
+import {compileRotationClip} from '../web/entity_pose.js';
 const near=(a,b)=>assert.ok(Math.abs(a-b)<1e-6,`${a} != ${b}`);
 const geom={description:{texture_width:32,texture_height:32},bones:[
   {name:'parent',pivot:[0,0,0],rotation:[0,0,90]},
@@ -18,9 +19,24 @@ if(process.argv.includes('--imported')){
   const data=JSON.parse(fs.readFileSync(new URL('../web/assets/entity-models.json',import.meta.url)));
   assert.equal(data.models.length,1);
   const model=data.models[0];assert.equal(model.id,'minecraft:chicken');
-  const m=buildEntityMesh(model.geometry,model.twoSidedBones);assert.equal(m.cubes,8);
+  const m=buildEntityMesh(model.geometry,model.twoSidedBones,true);assert.equal(m.cubes,8);
   assert.equal(m.twoSidedCount,72);assert.equal(m.singleCount,216);assert.equal(m.vertices.length,8*36*6);
   assert.ok(m.vertices.every(Number.isFinite));assert.ok(m.radius<2);
+  const clip=compileRotationClip(model.previewAnimation.data,model.geometry.bones.map(b=>b.name));
+  assert.equal(clip.clock,'distance');near(clip.sample(0).leg0[0],80);near(clip.sample(0).leg1[0],-80);
+  near(clip.sample(90/38.17).leg0[0],0);
+  const posed=poseEntityMesh(m,clip.sample(0),m.vertices.slice());assert.notDeepEqual(posed,m.vertices);
+  for(let i=0;i<posed.length;i++)if(i%6>=3)assert.equal(posed[i],m.vertices[i]);
   console.log('Original chicken geometry: '+m.cubes+' cubes, '+m.vertices.length/6+' vertices');
 }
 console.log('OK entity geometry: hierarchy, static rotation, bounds, UV and actor eligibility');
+
+const rig=buildEntityMesh(geom,[],true),out=rig.vertices.slice();
+poseEntityMesh(rig,{child:[0,0,90]},out);
+near(out[0],0);near(out[1],-.5);
+assert.equal(out[3],rig.vertices[3]);
+const clip=compileRotationClip({loop:true,animation_length:2,bones:{child:{rotation:{'0':[0,0,0],'2':[0,90,0]}}}},['child']);
+near(clip.sample(1).child[1],45);near(clip.sample(3).child[1],45);
+assert.throws(()=>compileRotationClip({bones:{child:{rotation:['globalThis.alert(1)',0,0]}}},['child']));
+assert.throws(()=>compileRotationClip({bones:{child:{position:[0,0,0]}}},['child']));
+console.log('OK entity skeletal preview: original expression subset, hierarchy and linear keyframes');

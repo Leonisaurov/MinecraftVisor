@@ -43,6 +43,34 @@ with sync_playwright() as pw:
     (out/"entity.json").write_text(json.dumps(report,indent=2))
     assert stats["entityModels"]["models"]==1 and stats["render"]["entityCount"]==4 and stats["render"]["entityDraws"]==2 and stats["render"]["entityTriangles"]==4*8*12
     assert delta>500 and front_feet_after>front_feet_before+10 and occlusion==0 and restore==0 and not errors,report
+    # Drive the original distance-based rotation clip explicitly. No actor
+    # position changes; the saved-world view remains static unless previewed.
+    preview=page.evaluate("""() => {
+      const s=__visor.state,r=s.renderer,prev=r.resScale;r.resScale=1;
+      const opts={far:s.radius*16+40,fov:s.fov,fog:s.fog,maxChunks:s.maxChunks,entities:s.entities,force:true};
+      const frames=[];
+      for(let i=0;i<12;i++){
+        const d=i*(360/38.17)/12;
+        const info=r.render(s.cam,{...opts,entityPreview:d});
+        frames.push({d,info,image:r.canvas.toDataURL('image/png')});
+      }
+      const info=r.render(s.cam,{...opts,entityPreview:null});
+      const restored=r.canvas.toDataURL('image/png');r.resScale=prev;
+      return {frames,restored,info,models:r.entityModelStats()};
+    }""")
+    frames=[]
+    for i,f in enumerate(preview["frames"]):
+        raw=base64.b64decode(f.pop("image").split(",",1)[1])
+        p=out/f"entity-pose-{i:02}.png";p.write_bytes(raw)
+        frames.append(Image.open(p).convert("RGB"))
+    from io import BytesIO
+    restored_pose=Image.open(BytesIO(base64.b64decode(preview.pop("restored").split(",",1)[1]))).convert("RGB")
+    pose_diff=sum(p!=(0,0,0) for p in ImageChops.difference(frames[0],frames[6]).getdata())
+    pose_restore=sum(p!=(0,0,0) for p in ImageChops.difference(on,restored_pose).getdata())
+    preview.update({"pose_pixel_difference":pose_diff,"restored_pixel_difference":pose_restore})
+    (out/"entity-pose.json").write_text(json.dumps(preview,indent=2))
+    frames[0].save(out/"entity-pose.gif",save_all=True,append_images=frames[1:],duration=180,loop=0)
+    assert pose_diff>50 and pose_restore==0 and preview["models"]["animatedModels"]==1 and preview["models"]["previewModels"]==0,preview
     # Stress the real renderer at the same pose with 100 repeated actors.
     ab=page.evaluate("""() => {
       const s=__visor.state,r=s.renderer,gl=r.gl,prev=r.resScale;r.resScale=1;
