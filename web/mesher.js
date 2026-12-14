@@ -456,56 +456,76 @@ function decodeChunk(msg) {
   const infos = []; // info de apariencia por índice de paleta
   const codes = new Uint16Array(CHUNK_VOL);
   const occupied = new Uint8Array(SECTIONS);
+  const overlays = new Map(); // overlapping non-air storage layers, by section
   for (const sec of msg.sections || []) {
     const cy = sec.cy | 0;
     if (cy < -4 || cy > 19) continue;
-    const palette = sec.palette || [];
-    const local = new Array(palette.length);
-    let hasSolid = false;
-    for (let i = 0; i < palette.length; i++) {
-      const nm = palette[i].name || 'minecraft:air';
-      const shape = shapeOf(nm, palette[i].states);
-      const orient = axisOf(nm, palette[i].states);
-      const cacheKey = nm + '#' + (shape ? shape.key : '') + '#' + orient +
-        '#' + variantKey(nm, palette[i].states);
-      let idx = nameIndex.get(cacheKey);
-      if (idx === undefined) {
-        idx = names.length;
-        names.push(nm);
-        keys[idx] = nm.replace(/^minecraft:/, '');
-        nameIndex.set(cacheKey, idx);
-        shapes[idx] = shape;
-        axes[idx] = orient;
-        const info = appearance(nm, palette[i].states);
-        infos[idx] = info;
-        full[idx] = info.opaque && !shape ? 1 : 0;
-        cover[idx] = coverOf(shape, info);
-        cat[idx] = categoryOf(nm.replace(/^minecraft:/, ''));
-        cut[idx] = (!info.air && (info.cross || info.alpha < 1 ||
-          info.group === 'leaves' || info.group === 'glass' ||
-          info.group === 'ice' || info.group === 'gel')) ? 1 : 0;
-        airFlag[idx] = info.air ? 1 : 0;
-        paletteCode[idx] = info.air ? 0 : (groupNumber(info) << 12) | idx;
+    const storages = Array.isArray(sec.storages) && sec.storages.length ? sec.storages : [sec];
+    for (let layer = 0; layer < storages.length; layer++) {
+      const storage = storages[layer];
+      const palette = storage.palette || [];
+      const local = new Array(palette.length);
+      let hasSolid = false;
+      for (let i = 0; i < palette.length; i++) {
+        const nm = palette[i].name || 'minecraft:air';
+        const shape = shapeOf(nm, palette[i].states);
+        const orient = axisOf(nm, palette[i].states);
+        const cacheKey = nm + '#' + (shape ? shape.key : '') + '#' + orient +
+          '#' + variantKey(nm, palette[i].states);
+        let idx = nameIndex.get(cacheKey);
+        if (idx === undefined) {
+          idx = names.length;
+          if (idx >= 4096) throw Error("chunk palette exceeds packed index capacity");
+          names.push(nm);
+          keys[idx] = nm.replace(/^minecraft:/, '');
+          nameIndex.set(cacheKey, idx);
+          shapes[idx] = shape;
+          axes[idx] = orient;
+          const info = appearance(nm, palette[i].states);
+          infos[idx] = info;
+          full[idx] = info.opaque && !shape ? 1 : 0;
+          cover[idx] = coverOf(shape, info);
+          cat[idx] = categoryOf(nm.replace(/^minecraft:/, ''));
+          cut[idx] = (!info.air && (info.cross || info.alpha < 1 ||
+            info.group === 'leaves' || info.group === 'glass' ||
+            info.group === 'ice' || info.group === 'gel')) ? 1 : 0;
+          airFlag[idx] = info.air ? 1 : 0;
+          paletteCode[idx] = info.air ? 0 : (groupNumber(info) << 12) | idx;
+        }
+        local[i] = idx;
+        if (!airFlag[idx]) hasSolid = true;
       }
-      local[i] = idx;
-      if (!airFlag[idx]) hasSolid = true;
-    }
-    if (!hasSolid) continue;
-    occupied[cy + 4] = 1;
-    const base = (cy + 4) * 4096;
-    const bits = sec.bits | 0;
-    if (bits === 0 || palette.length <= 1) {
-      const code = paletteCode[local[0]];
-      if (code) for (let pos = 0; pos < 4096; pos++) codes[base + CODE_OFF[pos]] = code;
-      continue;
-    }
-    const words = new Uint32Array(b64ToBuffer(sec.words));
-    const [wi, sh] = unpackTables(bits);
-    const mask = (1 << bits) - 1;
-    for (let pos = 0; pos < 4096; pos++) {
-      const p = (words[wi[pos]] >>> sh[pos]) & mask;
-      // Bedrock indexa con Y como componente rápida: pos = x·256 + z·16 + y.
-      codes[base + CODE_OFF[pos]] = paletteCode[local[p] || 0];
+      if (!hasSolid) continue;
+      occupied[cy + 4] = 1;
+      const base = layer === 0 ? (cy + 4) * 4096 : 0;
+      const output = layer === 0 ? codes : new Uint16Array(4096);
+      const bits = storage.bits | 0;
+      if (bits === 0 || palette.length <= 1) {
+        const code = paletteCode[local[0]];
+        if (code) for (let pos = 0; pos < 4096; pos++) output[base + CODE_OFF[pos]] = code;
+      } else {
+        const words = new Uint32Array(b64ToBuffer(storage.words));
+        const [wi, sh] = unpackTables(bits);
+        const mask = (1 << bits) - 1;
+        for (let pos = 0; pos < 4096; pos++) {
+          const p = (words[wi[pos]] >>> sh[pos]) & mask;
+          // Bedrock indexa con Y como componente rápida: pos = x·256 + z·16 + y.
+          output[base + CODE_OFF[pos]] = paletteCode[local[p] || 0];
+        }
+      }
+      if (layer > 0) {
+        const target = (cy + 4) * 4096;
+        let overlap = false;
+        for (let pos = 0; pos < 4096; pos++) {
+          if (!output[pos]) continue;
+          if (!codes[target + pos]) { codes[target + pos] = output[pos]; output[pos] = 0; }
+          else overlap = true;
+        }
+        if (overlap) {
+          if (!overlays.has(cy + 4)) overlays.set(cy + 4, []);
+          overlays.get(cy + 4).push(output);
+        }
+      }
     }
   }
   // tablas por índice de paleta: tiles (top, side, bottom) y tints (9 floats)
@@ -529,7 +549,7 @@ function decodeChunk(msg) {
       tintPacked[i * 3 + f] = r | (g << 8) | (b << 16);
     }
   }
-  return { cx: msg.cx, cz: msg.cz, dim: msg.dim | 0, names, keys, codes, occupied, tiles, tints, tintPacked, shapes, axes, full, cover, cat, cut };
+  return { cx: msg.cx, cz: msg.cz, dim: msg.dim | 0, names, keys, codes, occupied, overlays, tiles, tints, tintPacked, shapes, axes, full, cover, cat, cut };
 }
 
 function chunkKey(dim, cx, cz) { return dim + ':' + cx + ',' + cz; }
@@ -926,6 +946,24 @@ function emitBox(ctx, mesh, x, y, z, idx, group, b0, b1, tileOverride) {
       if (ncode && faceHidden(ctx, ncode, group, f)) continue;
     }
     emitFaceQuad(ctx, mesh, x, y, z, idx, group, f, b0, b1, tileOverride);
+  }
+}
+
+// A secondary liquid in a slab occupies only the complementary half-cell.
+// The solid/liquid interface is internal; do not emit it as an exposed face.
+function emitSlabLiquid(ctx, mesh, x, y, z, idx, group, shape) {
+  const bottom = shape.k === 'slab_bottom';
+  const b0 = [0, bottom ? 0.5 : 0, 0];
+  const b1 = [1, bottom ? 1 : 0.5, 1];
+  for (let f = 0; f < 6; f++) {
+    if (f === (bottom ? 3 : 2)) continue;
+    const face = FACES[f];
+    const nx = face.axis === 0 ? face.sign : 0;
+    const ny = face.axis === 1 ? face.sign : 0;
+    const nz = face.axis === 2 ? face.sign : 0;
+    const n = ctx.at(x + nx, y + ny, z + nz);
+    if (n && faceHidden(ctx, n, group, f)) continue;
+    emitFaceQuad(ctx, mesh, x, y, z, idx, group, f, b0, b1);
   }
 }
 
@@ -2086,7 +2124,7 @@ function meshChunk(ch, genId) {
   const secO = new Uint32Array(SECTIONS);
   const secC = new Uint32Array(SECTIONS);
   const secL = new Uint32Array(SECTIONS);
-  let minSec = SECTIONS, maxSec = -1;
+  let minSec = SECTIONS, maxSec = -1, unsupportedLayers = 0;
   // Grafo de visibilidad por sección: bits 0-5 = caras con muro opaco,
   // bit 6 = sección completamente opaca. Las secciones vacías quedan a 0
   // (todo transitable).
@@ -2131,6 +2169,18 @@ function meshChunk(ch, genId) {
         recordCube(ctx, x, y, z, idx, group, orient, baseY);
       }
     }
+    for (const layer of ch.overlays.get(s) || []) {
+      for (let pos = 0; pos < 4096; pos++) {
+        const code = layer[pos];
+        if (!code) continue;
+        const idx = code & 4095, group = code >>> 12;
+        const shape = ch.shapes[ch.codes[base + pos] & 4095];
+        if ((group === G_WATER || group === G_LAVA) &&
+            (shape?.k === 'slab_bottom' || shape?.k === 'slab_top')) {
+          emitSlabLiquid(ctx, liquid, pos & 15, baseY + (pos >> 8), (pos >> 4) & 15, idx, group, shape);
+        } else unsupportedLayers++;
+      }
+    }
     greedySection(solid, cutouts, baseY);
     for (let i = 0; i < gWritten; i++) {
       const gi = G_WRITTEN[i];
@@ -2148,7 +2198,7 @@ function meshChunk(ch, genId) {
   const l = liquid.finish();
   self.postMessage({
     type: 'mesh', key: chunkKey(ch.dim, ch.cx, ch.cz), cx: ch.cx, cz: ch.cz, dim: ch.dim,
-    gen: genId,
+    gen: genId, unsupportedLayers,
     minY: maxSec < 0 ? Y_MIN : (minSec - 4) * 16,
     maxY: maxSec < 0 ? Y_MAX + 1 : (maxSec - 4) * 16 + 16,
     sec: sec.buffer,

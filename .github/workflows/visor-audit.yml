@@ -127,6 +127,41 @@ jobs:
                   (out / "browser.json").write_text(json.dumps({"results":results,"errors":errors,"backend":"software SwiftShader, not a hardware benchmark"}, indent=2))
                   browser.close()
           PY
+      - name: Render layered synthetic HTTP fixture
+        shell: bash
+        run: |
+          mkdir -p evidence
+          PYTHONPATH=. python tests/layer_fixture.py >evidence/layer-server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..100}; do
+            if curl -fsS http://127.0.0.1:8766/api/status >evidence/layer-status.json; then break; fi
+            sleep .2
+          done
+          python - <<'PY'
+          import base64, json
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+          out = Path("evidence")
+          errors = []
+          with sync_playwright() as pw:
+              browser = pw.chromium.launch(args=["--use-angle=swiftshader","--enable-unsafe-swiftshader"])
+              page = browser.new_page(viewport={"width":960,"height":600})
+              page.on("pageerror",lambda e:errors.append(str(e)))
+              page.goto("http://127.0.0.1:8766/")
+              page.wait_for_function("window.__visor?.stats().meshes === 1 && window.__visor.stats().pending === 0",timeout=90000)
+              page.evaluate("__visor.setPose(8.5,4,12.5,0,-0.45)")
+              page.wait_for_timeout(500)
+              stats = page.evaluate("__visor.stats()")
+              liquid_quads = page.evaluate("[...__visor.state.renderer.chunks.values()][0].liquid.quads")
+              assert stats["unsupportedLayers"] == 1 and liquid_quads > 0
+              capture = page.evaluate("__visor.capture()")
+              (out/"layered-fixture.png").write_bytes(base64.b64decode(capture.split(",",1)[1]))
+              page.screenshot(path=str(out/"layered-fixture-ui.png"))
+              (out/"layered-fixture.json").write_text(json.dumps({"stats":stats,"liquid_quads":liquid_quads,"errors":errors,"fixture":"synthetic, not LevelDB"},indent=2))
+              assert not errors, errors
+              browser.close()
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:

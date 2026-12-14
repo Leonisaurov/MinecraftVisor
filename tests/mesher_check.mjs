@@ -581,6 +581,22 @@ ok(exposed.solid.quads === 6, 'partial neighbor must not hide full stone face');
 const lily = await boundary(30, [B('air'), B('waterlily')], [[0,0,0,1]]);
 ok(lily.solid.quads > 0 && lily.liquid.quads === 0, 'waterlily must use plant geometry');
 
+// Two storages: water above a bottom slab, below a top slab, and in an air cell.
+const primary = section(0, [B('air'), B('oak_slab', {'minecraft:vertical_half':'bottom'}),
+  B('oak_slab', {'minecraft:vertical_half':'top'}), B('oak_fence')], [[1,0,1,1],[5,0,5,2],[12,0,12,3]]);
+const water = section(0, [B('air'), B('water')], [[1,0,1,1],[5,0,5,1],[8,0,8,1],[12,0,12,1]]);
+chunkPayload = {x:40,z:0,dim:0,sections:[{...primary,storages:[primary,water]}]};
+send({type:'load',cx:40,cz:0,dim:0,key:'0:40,0',gen:1});
+const layered = await nextMsg();
+ok(layered.type === 'mesh' && layered.unsupportedLayers === 1, 'layer diagnostics must count unsupported fence overlap');
+ok(layered.liquid.quads === 16, 'layered liquid: two five-face halves plus one six-face water block');
+const lv = new Uint32Array(layered.liquid.vertices);
+for(let i=0;i<lv.length;i+=3) {
+  const p=lv[i], x=((p&511)-16)/16, y=(((p>>>18)&8191)-1024)/16, z=(((p>>>9)&511)-16)/16;
+  if(x>=1 && x<=2 && z>=1 && z<=2) ok(y>=.5 && y<=1,'bottom slab liquid escaped upper half');
+  if(x>=5 && x<=6 && z>=5 && z<=6) ok(y>=0 && y<=.5,'top slab liquid escaped lower half');
+}
+
 // ---------------------------------------------------------------- resultado
 if (fails.length) {
   console.error(`FALLO mesher: ${fails.length}`);

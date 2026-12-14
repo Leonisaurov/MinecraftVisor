@@ -9,7 +9,6 @@ nunca se escribe nada sobre el mundo del usuario.
 """
 from __future__ import annotations
 
-import base64
 import os
 import shutil
 import struct
@@ -17,6 +16,8 @@ import sys
 import tempfile
 import zipfile
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+from .subchunk_wire import serialize_storages
 
 # ---------------------------------------------------------------- import path
 
@@ -239,39 +240,9 @@ class WorldSource:
                 parsed = parse_subchunk(raw)
             except Exception:  # subchunk corrupto: se omite, el resto sigue
                 continue
-            if not parsed.get("storages"):
-                continue
-            storage = parsed["storages"][0]  # capa principal
-            palette: List[Dict[str, Any]] = []
-            only_air = True
-            for entry in storage["palette"]:
-                data = tag_to_python(entry)
-                if not isinstance(data, dict):
-                    data = {"name": "minecraft:air"}
-                name = str(data.get("name", "minecraft:air"))
-                states = data.get("states") or {}
-                if isinstance(states, dict):
-                    states = {k: v for k, v in states.items() if v not in (None, "")}
-                else:
-                    states = {}
-                palette.append({"name": name, "states": states})
-                if name != "minecraft:air":
-                    only_air = False
-            if only_air:
-                continue
-            bits = int(storage["bits"])
-            words = storage["words"]
-            encoded = ""
-            if bits and words:
-                encoded = base64.b64encode(
-                    struct.pack(f"<{len(words)}I", *words)
-                ).decode("ascii")
-            sections.append({
-                "cy": cy,
-                "bits": bits,
-                "palette": palette,
-                "words": encoded,
-            })
+            section = serialize_storages(cy, parsed.get("storages", []), tag_to_python)
+            if section is not None:
+                sections.append(section)
         if not sections:
             return None
         return {"x": cx, "z": cz, "dim": dim, "sections": sections}

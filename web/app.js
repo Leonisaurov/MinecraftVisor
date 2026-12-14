@@ -476,7 +476,7 @@ function processUploads() {
     state.renderer.setChunk(msg.key, msg.cx, msg.cz,
       meshData(msg.solid, msg.secO), meshData(msg.liquid, msg.secL),
       msg.minY, msg.maxY, msg.sec, msg.secC, msg.links);
-    state.chunks.set(msg.key, { cx: msg.cx, cz: msg.cz, dim: msg.dim });
+    state.chunks.set(msg.key, { cx: msg.cx, cz: msg.cz, dim: msg.dim, unsupportedLayers: msg.unsupportedLayers || 0 });
     state.pending.delete(msg.key);
     if (performance.now() - t0 > budget) break;
   }
@@ -693,9 +693,11 @@ function updateHud(info, dt) {
     `${dimensionName(state.dim)} · ${compass(c.yaw)}`;
   const chunk = `${Math.floor(c.x / 16)}, ${Math.floor(c.z / 16)}`;
   const res = state.resScale < 1 ? ` · res ${Math.round(state.resScale * 100)}%` : '';
+  const unsupported = [...state.chunks.values()].reduce((n,c) => n + (c.unsupportedLayers || 0),0);
+  const layerWarning = unsupported ? ` · capas no representadas: ${unsupported}` : '';
   $('stats').textContent =
     `${state.fps} fps · vel ${state.speed} · chunk ${chunk} · ` +
-    `${info.visible}/${info.total} mallas · ${state.entities.length} ent.${res}`;
+    `${info.visible}/${info.total} mallas · ${state.entities.length} ent.${res}${layerWarning}`;
 }
 
 function drawEntities() {
@@ -1222,6 +1224,7 @@ window.__visor = {
       meshes: state.renderer ? state.renderer.chunks.size : 0,
       mesh: state.renderer ? state.renderer.meshStats() : null,
       render: state.lastInfo,
+      unsupportedLayers: [...state.chunks.values()].reduce((n, c) => n + (c.unsupportedLayers || 0), 0),
       entities: state.entities.length,
       cam: { ...state.cam },
       dim: state.dim,
