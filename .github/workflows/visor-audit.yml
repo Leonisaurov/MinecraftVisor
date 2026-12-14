@@ -1,0 +1,87 @@
+name: Visor audit
+on:
+  push:
+    branches: ['chatgpt/visor-audit']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install numpy
+      - run: python -m unittest discover -s tests -v
+      - run: |
+          node tests/camera_check.mjs
+          node tests/mesher_check.mjs
+          node tests/renderer_check.mjs
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install numpy playwright pillow
+          python -m playwright install --with-deps chromium
+      - name: Render real procedural terrain in Chromium
+        shell: bash
+        run: |
+          mkdir -p evidence
+          python -m visor.server --seed 123456789 --port 8765 >evidence/server.log 2>&1 &
+          trap 'kill $! 2>/dev/null || true' EXIT
+          for i in {1..100}; do
+            if curl -fsS http://127.0.0.1:8765/api/status >evidence/status.json; then break; fi
+            sleep .2
+          done
+          python - <<'PY'
+          import base64, io, json, time
+          from pathlib import Path
+          from PIL import Image
+          from playwright.sync_api import sync_playwright
+          out = Path("evidence")
+          errors, results = [], []
+          with sync_playwright() as pw:
+              browser = pw.chromium.launch(args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader"])
+              page = browser.new_page(viewport={"width":960,"height":600})
+              page.on("pageerror", lambda e: errors.append(str(e)))
+              page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+              try:
+                  page.goto("http://127.0.0.1:8765/")
+                  page.wait_for_function("window.__visor?.state?.running", timeout=30000)
+                  page.wait_for_function("window.__visor.stats().meshes >= 12 && window.__visor.stats().visible > 0", timeout=90000)
+                  for label, pose in [("spawn",None), ("aerial",[0,140,0,0,-0.6]), ("travel",[256,110,256,0,-0.4])]:
+                      if pose:
+                          page.evaluate("(p) => window.__visor.setPose(...p)", pose)
+                          page.wait_for_function("window.__visor.stats().pending < 12 && window.__visor.stats().visible > 0", timeout=90000)
+                      page.wait_for_timeout(1500)
+                      stats = page.evaluate("window.__visor.stats()")
+                      lost = page.evaluate("window.__visor.state.renderer.gl.isContextLost()")
+                      capture = page.evaluate("window.__visor.capture()")
+                      raw = base64.b64decode(capture.split(",",1)[1])
+                      (out / (label + ".png")).write_bytes(raw)
+                      page.screenshot(path=str(out / (label + "-ui.png")))
+                      image = Image.open(io.BytesIO(raw)).convert("RGB")
+                      colors = len(set(image.resize((96,60)).getdata()))
+                      results.append({"label":label,"stats":stats,"context_lost":lost,"sample_colors":colors})
+                      assert not lost and stats["mesh"]["vertices"] > 0 and stats["visible"] > 0
+                      assert colors > 20, "Unexpectedly uniform canvas"
+                  assert not errors, errors
+              finally:
+                  (out / "browser.json").write_text(json.dumps({"results":results,"errors":errors,"backend":"software SwiftShader, not a hardware benchmark"}, indent=2))
+                  browser.close()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: visor-browser-evidence
+          path: evidence/
