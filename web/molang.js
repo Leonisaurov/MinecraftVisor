@@ -7,7 +7,7 @@ const functions=Object.freeze({
  'math.clamp':[3,(x,a,b)=>Math.max(a,Math.min(b,x))],
  'math.lerp':[3,(a,b,t)=>a+(b-a)*t]
 });
-const queries=new Set(['anim_time','key_frame_lerp_time']);
+const queries=new Set(['anim_time','key_frame_lerp_time','is_resting','target_x_rotation','target_y_rotation']);
 const checked=x=>{if(!Number.isFinite(x)||Math.abs(x)>limit)throw Error('Molang numeric limit');return x;};
 export function compileMolang(source){
   if(typeof source!=='string'||source.length>1024)throw Error('invalid Molang expression');

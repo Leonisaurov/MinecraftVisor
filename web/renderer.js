@@ -679,16 +679,17 @@ export class Renderer {
     this.entityModels.set(id,{vao,vbo,tex,count:mesh.vertices.length/6,singleCount:mesh.singleCount??mesh.vertices.length/6,twoSidedCount:mesh.twoSidedCount||0,bytes:mesh.vertices.byteLength+image.width*image.height*4+rigBytes,rigVbo,rigBytes,boxes,radius:mesh.radius,clip:animated?clip:null,mesh:animated?mesh:null,pose:animated?mesh.vertices.slice():null,phase:null,palette:null,cpuDirty:false,gpuPose:false});
     this.entityVersion++;
   }
-  updateEntityPreview(value,gpu=true){
+  updateEntityPreview(value,gpu=true,resting=false){
     const phase=Number.isFinite(value)?Math.floor(Math.max(0,Math.min(value,1e6))*20+1e-7)/20:null;
     let updates=0,uploadBytes=0;
     for(const m of this.entityModels.values()){
       const gpuPose=phase!==null&&gpu;
-      if(!m.clip||(m.phase===phase&&m.gpuPose===gpuPose))continue;
+      const queryKey=m.clip?.controller?!!resting:false;
+      if(!m.clip||(m.phase===phase&&m.gpuPose===gpuPose&&m.queryKey===queryKey))continue;
       let vertices=null,palette=null,radius=m.mesh.radius;
       try{
         if(phase!==null){
-          const sample=m.clip.sample(phase);
+          const sample=m.clip.sample(phase,{is_resting:queryKey?1:0,target_x_rotation:0,target_y_rotation:0});
           if(gpuPose){
             palette=bonePalette(m.mesh.rig,sample);radius=paletteRadius(m.boxes,palette);
           }else{
@@ -700,20 +701,21 @@ export class Renderer {
         console.warn('Preview disabled for unsupported pose:',String(e));m.clip=null;
         vertices=null;palette=null;radius=m.mesh.radius;
       }
+      if(phase===null)m.clip?.reset?.();
       if(!vertices&&m.cpuDirty)vertices=m.mesh.vertices;
       if(vertices){
         this.gl.bindBuffer(this.gl.ARRAY_BUFFER,m.vbo);this.gl.bufferSubData(this.gl.ARRAY_BUFFER,0,vertices);
         uploadBytes+=vertices.byteLength;
       }
       m.cpuDirty=!!(vertices&&vertices!==m.mesh.vertices);m.palette=palette;m.radius=radius;
-      m.phase=m.clip?phase:null;m.gpuPose=!!palette;updates++;
+      m.phase=m.clip?phase:null;m.gpuPose=!!palette;m.queryKey=queryKey;updates++;
     }
     if(updates)this.entityVersion++;
     return uploadBytes;
   }
   entityModelFor(e){return eligibleEntity(e)?this.entityModels.get(e.id)||null:null;}
   entityModelStats(){
-    return {models:this.entityModels.size,bytes:[...this.entityModels.values()].reduce((n,m)=>n+m.bytes,0),instanceBufferBytes:this.entityInstanceVbo?this.entityInstanceData.byteLength:0,rigBufferBytes:[...this.entityModels.values()].reduce((n,m)=>n+m.rigBytes,0),animatedModels:[...this.entityModels.values()].filter(m=>m.clip).length,previewModels:[...this.entityModels.values()].filter(m=>m.phase!==null).length};
+    return {models:this.entityModels.size,bytes:[...this.entityModels.values()].reduce((n,m)=>n+m.bytes,0),instanceBufferBytes:this.entityInstanceVbo?this.entityInstanceData.byteLength:0,rigBufferBytes:[...this.entityModels.values()].reduce((n,m)=>n+m.rigBytes,0),animatedModels:[...this.entityModels.values()].filter(m=>m.clip).length,previewModels:[...this.entityModels.values()].filter(m=>m.phase!==null).length,controllers:[...this.entityModels.values()].filter(m=>m.clip?.controller).length,controllerStates:Object.fromEntries([...this.entityModels].filter(([id,m])=>m.clip?.controller).map(([id,m])=>[id,m.clip.state]))};
   }
   drawEntityModels(entities,camera,common,originX,originZ,fwd,twoSided=true,instanced=true){
     const gl=this.gl;
@@ -943,7 +945,7 @@ export class Renderer {
 
   render(camera, opts = {}) {
     const gl = this.gl;
-    const poseUpdateBytes=this.updateEntityPreview(opts.entities?.length?opts.entityPreview:null,opts.entityGpuPose!==false);
+    const poseUpdateBytes=this.updateEntityPreview(opts.entities?.length?opts.entityPreview:null,opts.entityGpuPose!==false,opts.entityResting===true);
     const { width, height } = this.resize();
     const fogColor = opts.fogColor || [0.62, 0.78, 0.95];
     const far = opts.far || 256;

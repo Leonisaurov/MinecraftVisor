@@ -1,5 +1,6 @@
 import { buildEntityMesh, loadEntityImage } from './entity_models.js';
 import { compileRotationClip, mixClips } from './entity_pose.js';
+import { compileController } from './entity_controller.js';
 // MinecraftVisor · aplicación web
 import { Renderer } from './renderer.js';
 import { LodStream, atlasColors } from './lod.js';
@@ -35,7 +36,7 @@ const state = {
   inflight: 0,
   gen: 0,
   entities: [],
-  entityFetch:0, entityPreviewStart:null,
+  entityFetch:0, entityPreviewStart:null, entityResting:false,
   biomeProbe:null, biomeKey:'', biomeNext:0,
   showEntities: true,
   fog: true,
@@ -159,12 +160,18 @@ async function initRenderer() {
           const base=model.previewAnimation?compileRotationClip(model.previewAnimation.data,names):null;
           clip=model.previewLayers?mixClips([...(base?[{clip:base,weight:1}]:[]),...model.previewLayers.map(l=>({clip:compileRotationClip(l.data,names),weight:l.weight}))]):base;
         }catch(e){console.warn('Animación no soportada '+model.id+': '+String(e));}
+        if(model.previewController)try{
+          const names=model.geometry.bones.map(b=>b.name);
+          const clips=new Map(Object.entries(model.previewController.clips).map(([alias,data])=>[alias,compileRotationClip(data,names)]));
+          clip=compileController(model.previewController.data,clips);
+        }catch(e){console.warn('Controlador no soportado '+model.id+': '+String(e));}
         const mesh=buildEntityMesh(model.geometry,model.twoSidedBones||[],!!clip),image=await loadEntityImage(model.texture);
         state.renderer.setEntityModel(model.id,mesh,image,clip);
       } catch(e){console.warn('Modelo no soportado '+model.id+': '+String(e));}
     }
   }catch(e){console.warn('Modelos de entidades no disponibles:',String(e));}
   $('entity-preview').disabled=state.renderer.entityModelStats().animatedModels===0;
+  $('entity-resting').disabled=state.renderer.entityModelStats().controllers===0;
   const colors=atlasColors(state.atlasImage,atlasMeta(),appearance);
   state.lod=new LodStream(state.renderer,colors);
   state.resScale = state.renderer.resScale;
@@ -606,7 +613,7 @@ function renderOpts(force = false) {
   const lodRadius=state.status?.lod&&state.dim===0&&state.lodRadius>state.radius?state.lodRadius:0;
   const far = lodRadius ? lodRadius*16+40 : nearFar;
   const fogColor = [0.62, 0.78, 0.95];
-  return { fov: state.fov, far, nearFar, lodRadius, nearRadius:state.radius, fogColor, fog: state.fog, maxChunks: state.maxChunks, entities:state.showEntities?state.entities:null, entityPreview:state.entityPreviewStart===null?null:(performance.now()-state.entityPreviewStart)/1000, force };
+  return { fov: state.fov, far, nearFar, lodRadius, nearRadius:state.radius, fogColor, fog: state.fog, maxChunks: state.maxChunks, entities:state.showEntities?state.entities:null, entityPreview:state.entityPreviewStart===null?null:(performance.now()-state.entityPreviewStart)/1000, entityResting:state.entityResting, force };
 }
 
 // Captura en el mismo tick que el render: no hace falta preserveDrawingBuffer.
@@ -1041,7 +1048,7 @@ function resetSettings() {
   state.invertY = false;
   state.smooth = true;
   state.showEntities = true;
-  state.entityPreviewStart=null;$('entity-preview').checked=false;
+  state.entityPreviewStart=null;$('entity-preview').checked=false;state.entityResting=false;$('entity-resting').checked=false;
   state.fog = true;
   if(state.lighting||state.biomeTint){state.lighting=false;state.biomeTint=false;resetChunks();}
   state.animateTextures=false;state.renderer?.stopAnimations();
@@ -1268,6 +1275,7 @@ function bindViewerUI() {
   $('invert-y').addEventListener('change', (e) => { state.invertY = e.target.checked; saveSettings(); });
   $('show-entities').addEventListener('change', (e) => { state.showEntities = e.target.checked; saveSettings(); });
   $('entity-preview').addEventListener('change',e=>{state.entityPreviewStart=e.target.checked?performance.now():null;});
+  $('entity-resting').addEventListener('change',e=>{state.entityResting=e.target.checked;});
   $('btn-snap').addEventListener('click', () => {
     const url = captureView();
     if (!url) return;
