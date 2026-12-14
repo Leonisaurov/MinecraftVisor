@@ -635,6 +635,21 @@ ok(replacement.type==='mesh' && replacement.requestId===106,'replacement request
 await new Promise(r=>setTimeout(r,40));
 ok(!inbox.some(m=>m.requestId===105),'obsolete response never published');
 send({type:'clear',gen:3});
+// Two virtual workers: capture A's compact halo, clear the local voxel cache,
+// load B, then deliver A's halo. Compare geometry with the ordinary border test.
+chunkPayload={sections:[section(0,[B('air'),B('stone')],[[0,0,0,1]])]};
+send({type:'load',cx:81,cz:0,dim:0,key:'0:81,0',gen:3,requestId:201,shareHalo:true});
+const edge=await nextMsg();
+ok(edge.type==='halo' && edge.halo.codes.byteLength===1920,'one occupied section halo is 960 words');
+ok((await nextMsg()).solid.quads===6,'source mesh intact after halo extraction');
+send({type:'clear',gen:4});
+chunkPayload={sections:[section(0,[B('air'),B('oak_slab'),B('stone')],[[15,0,0,2]])]};
+send({type:'load',cx:80,cz:0,dim:0,key:'0:80,0',gen:4,requestId:202});
+ok((await nextMsg()).solid.quads===6,'remote border before halo');
+send({type:'halo',cx:81,cz:0,dim:0,gen:4,halo:edge.halo});
+const remoteRepair=await rawMsg();
+ok(remoteRepair.remesh && remoteRepair.solid.quads===5,'remote halo repairs border with correct palette');
+send({type:'clear',gen:5});
 
 // ---------------------------------------------------------------- resultado
 if (fails.length) {

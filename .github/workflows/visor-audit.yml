@@ -24,6 +24,7 @@ jobs:
           node tests/renderer_check.mjs
           node tests/visibility_check.mjs
           node tests/chunk_binary_check.mjs
+          node tests/halo_check.mjs
       - name: Archive exact source revision
         run: git archive --format=zip --output=visor-source.zip HEAD
       - uses: actions/upload-artifact@v4
@@ -139,6 +140,7 @@ jobs:
                   (out/"streaming.json").write_text(json.dumps(stream,indent=2))
                   assert stream["cancelled"] > 0 and stream["pending"] == 0 and stream["inflight"] == 0
                   assert stream["maxDistance"] <= 8 and stream["requests"] == stream["chunks"]
+                  assert stream["halos"] > 0 and stream["haloWordBytes"] > 0, stream
                   assert not errors, errors
               finally:
                   (out / "browser.json").write_text(json.dumps({"results":results,"errors":errors,"backend":"software SwiftShader, not a hardware benchmark"}, indent=2))

@@ -23,6 +23,8 @@ const state = {
   nextRequest: 0,
   streamCancelled: 0,
   streamRemeshed: 0,
+  streamHaloBytes: 0,
+  streamHalos: 0,
   inflight: 0,
   gen: 0,
   entities: [],
@@ -294,7 +296,7 @@ function resetChunks() {
   state.chunks.clear();
   state.pending.clear();
   state.requests.clear();
-  state.streamCancelled = state.streamRemeshed = 0;
+  state.streamCancelled = state.streamRemeshed = state.streamHaloBytes = state.streamHalos = 0;
   state.queued.clear();
   state.inflight = 0;
   state.uploadQueue.length = 0;
@@ -315,6 +317,15 @@ function onWorkerMessage(msg) {
   // A late result for a cancelled/reissued coordinate must never release
   // the slot or overwrite the mesh of its replacement.
   if (msg.key && (!request || msg.requestId !== request.id)) return;
+  if (msg.type === 'halo') {
+    const targets = neighborWorkers(msg.cx,msg.cz,request.worker);
+    for(const worker of targets) {
+      worker.postMessage({type:'halo',gen:msg.gen,cx:msg.cx,cz:msg.cz,dim:msg.dim,halo:msg.halo});
+      state.streamHalos++;
+      state.streamHaloBytes += msg.halo?.codes?.byteLength || 0;
+    }
+    return;
+  }
   const releaseSlot = () => {
     if (!request || !request.inflight) return;
     request.inflight = false;
@@ -363,6 +374,16 @@ function nextWorker(cx, cz) {
   // mismos tiles 4x4 al mismo worker: conserva el culling entre chunks vecinos
   const tile = (cx >> 2) + (cz >> 2);
   return workers[((tile % workers.length) + workers.length) % workers.length];
+}
+
+function neighborWorkers(cx,cz,owner) {
+  const targets=new Set();
+  for(let dx=-1;dx<=1;dx++) for(let dz=-1;dz<=1;dz++) {
+    if(!dx&&!dz) continue;
+    const worker=nextWorker(cx+dx,cz+dz);
+    if(worker!==owner) targets.add(worker);
+  }
+  return targets;
 }
 
 async function loadEntities() {
@@ -527,7 +548,7 @@ function fetchChunk(cx, cz, key, gen) {
   state.requests.set(key, request);
   state.inflight++;
   worker.postMessage({
-    type: 'load', cx, cz, dim: state.dim, key, gen, requestId: request.id, waitMask: waitMaskOf(cx, cz),
+    type: 'load', cx, cz, dim: state.dim, key, gen, requestId: request.id, waitMask: waitMaskOf(cx, cz), shareHalo: neighborWorkers(cx,cz,worker).size>0,
   });
 }
 
@@ -1251,7 +1272,7 @@ window.__visor = {
       total: state.lastInfo ? state.lastInfo.total : null,
       chunks: state.chunks.size,
       pending: state.pending.size,
-      stream: {cancelled:state.streamCancelled,remeshed:state.streamRemeshed,inflight:state.inflight,uploads:state.uploadQueue.length},
+      stream: {cancelled:state.streamCancelled,remeshed:state.streamRemeshed,halos:state.streamHalos,haloWordBytes:state.streamHaloBytes,inflight:state.inflight,uploads:state.uploadQueue.length},
       meshes: state.renderer ? state.renderer.chunks.size : 0,
       mesh: state.renderer ? state.renderer.meshStats() : null,
       render: state.lastInfo,

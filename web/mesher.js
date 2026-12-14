@@ -2,6 +2,7 @@
 import { loadTextureAssets, appearance, voxelShape, variantKey, blockGeometry } from './textures.js';
 import { sectionLinks } from './visibility.js';
 import { decodeBinaryChunk } from './chunk_binary.js';
+import { makeHalo, haloAt } from './halo.js';
 
 const Y_MIN = -64;
 const Y_MAX = 319;
@@ -19,6 +20,7 @@ const MAX_CHUNKS = 72; // caché LRU: al volver a una zona no se re-descarga ni 
 const WAIT_MS = 300;
 const waiting = new Map(); // key -> {ch, gen, waitMask, timer}
 const active = new Map(); // requested coordinates, including visible meshes
+const halos = new Map(); // perimeter data from other workers, immutable per world generation
 const empty = new Set(); // known empty columns satisfy waiting neighbors
 const dirty = new Set();
 let dirtyTimer = null;
@@ -48,6 +50,15 @@ function trimChunks() {
   for(const key of chunks.keys()) {
     if(chunks.size<=MAX_CHUNKS) break;
     if(!active.has(key)) chunks.delete(key);
+  }
+  // Prefer to retain any halo referenced by a currently active coordinate.
+  for(const [key,h] of halos) {
+    if(halos.size<=MAX_CHUNKS*2) break;
+    let needed=false;
+    for(let dx=-1;dx<=1;dx++) for(let dz=-1;dz<=1;dz++) {
+      if(active.has(chunkKey(h.dim,h.cx+dx,h.cz+dz))) needed=true;
+    }
+    if(!needed) halos.delete(key);
   }
   while(empty.size>MAX_CHUNKS*2) {
     const key=[...empty].find(k=>!active.has(k));
@@ -600,7 +611,10 @@ function makeReadCtx(ch) {
   for (let ix = -1; ix <= 1; ix++) {
     for (let iz = -1; iz <= 1; iz++) {
       nbr[(ix + 1) * 3 + (iz + 1)] = ix === 0 && iz === 0
-        ? ch : chunks.get(chunkKey(ch.dim, ch.cx + ix, ch.cz + iz)) || null;
+        ? ch : (() => {
+          const key=chunkKey(ch.dim,ch.cx+ix,ch.cz+iz);
+          return chunks.get(key) || halos.get(key)?.halo || null;
+        })();
     }
   }
   // Palettes belong to their chunk. Translate neighbor codes into a temporary
@@ -621,7 +635,9 @@ function makeReadCtx(ch) {
     }
     const i = (ax < 0 ? 0 : ax > 15 ? 2 : 1) * 3 + (az < 0 ? 0 : az > 15 ? 2 : 1);
     const t = nbr[i];
-    return t ? translate(t.codes[(ay - Y_MIN) * 256 + (((az + 16) & 15) << 4) + ((ax + 16) & 15)], offsets[i]) : 0;
+    if(!t) return 0;
+    const lx=(ax+16)&15, lz=(az+16)&15, ly=ay-Y_MIN;
+    return translate(t.perimeter ? haloAt(t,lx,ly,lz) : t.codes[ly*256+(lz<<4)+lx],offsets[i]);
   };
   return { at, tiles: ch.tiles, tintPacked: ch.tintPacked, cut: ch.cut,
     ...meta, axes: ch.axes };
@@ -2084,10 +2100,10 @@ function emitShape(ctx, mesh, x, y, z, idx, group, shape) {
 // máscara de vecinos laterales presentes: 1 +x, 2 -x, 4 +z, 8 -z
 function sideMask(ch) {
   let mask = 0;
-  if ((chunks.has(chunkKey(ch.dim, ch.cx + 1, ch.cz)) || empty.has(chunkKey(ch.dim, ch.cx + 1, ch.cz)))) mask |= 1;
-  if ((chunks.has(chunkKey(ch.dim, ch.cx - 1, ch.cz)) || empty.has(chunkKey(ch.dim, ch.cx - 1, ch.cz)))) mask |= 2;
-  if ((chunks.has(chunkKey(ch.dim, ch.cx, ch.cz + 1)) || empty.has(chunkKey(ch.dim, ch.cx, ch.cz + 1)))) mask |= 4;
-  if ((chunks.has(chunkKey(ch.dim, ch.cx, ch.cz - 1)) || empty.has(chunkKey(ch.dim, ch.cx, ch.cz - 1)))) mask |= 8;
+  if ((chunks.has(chunkKey(ch.dim, ch.cx + 1, ch.cz)) || empty.has(chunkKey(ch.dim, ch.cx + 1, ch.cz)) || halos.has(chunkKey(ch.dim, ch.cx + 1, ch.cz)))) mask |= 1;
+  if ((chunks.has(chunkKey(ch.dim, ch.cx - 1, ch.cz)) || empty.has(chunkKey(ch.dim, ch.cx - 1, ch.cz)) || halos.has(chunkKey(ch.dim, ch.cx - 1, ch.cz)))) mask |= 2;
+  if ((chunks.has(chunkKey(ch.dim, ch.cx, ch.cz + 1)) || empty.has(chunkKey(ch.dim, ch.cx, ch.cz + 1)) || halos.has(chunkKey(ch.dim, ch.cx, ch.cz + 1)))) mask |= 4;
+  if ((chunks.has(chunkKey(ch.dim, ch.cx, ch.cz - 1)) || empty.has(chunkKey(ch.dim, ch.cx, ch.cz - 1)) || halos.has(chunkKey(ch.dim, ch.cx, ch.cz - 1)))) mask |= 8;
   return mask;
 }
 
@@ -2258,6 +2274,14 @@ function meshChunk(ch, genId, requestId, remesh=false) {
 
 let gen = 0;
 
+function shareHalo(msg,request,ch) {
+  if(!msg.shareHalo) return;
+  // Only send boundary columns, not the full decoded voxel volume.
+  const halo=ch ? makeHalo(ch) : null;
+  self.postMessage({type:'halo',key:msg.key,cx:msg.cx,cz:msg.cz,dim:msg.dim,gen:msg.gen,requestId:request.id,halo},
+    halo ? [halo.codes.buffer,halo.offsets.buffer] : []);
+}
+
 async function handleLoad(msg,request) {
   await assetsReady;
   const key = msg.key || chunkKey(msg.dim | 0, msg.cx, msg.cz);
@@ -2266,6 +2290,7 @@ async function handleLoad(msg,request) {
   if (cached) {
     chunks.delete(key);
     chunks.set(key, cached);
+    shareHalo(msg,request,cached);
     wakeWaiters();
     meshOrWait(cached, request, msg.waitMask);
     return;
@@ -2280,6 +2305,7 @@ async function handleLoad(msg,request) {
   if(!current(key,request)) return;
   if (!data?.sections?.length) {
     empty.add(key);
+    shareHalo(msg,request,null);
     trimChunks();
     wakeWaiters();
     self.postMessage({type:'empty',key,cx:msg.cx,cz:msg.cz,dim:msg.dim|0,gen:msg.gen,requestId:request.id});
@@ -2287,6 +2313,7 @@ async function handleLoad(msg,request) {
   }
   const ch = decodeChunk({ ...data, cx: msg.cx, cz: msg.cz, dim: msg.dim | 0 });
   chunks.set(key,ch);
+  shareHalo(msg,request,ch);
   trimChunks();
   // Mark already emitted neighbors BEFORE waking waiters, so newly built
   // meshes are not needlessly remeshed with the same neighbor data.
@@ -2307,7 +2334,7 @@ function removeRequest(key,request) {
 function clearRequests(nextGen) {
   for(const [key,req] of active) removeRequest(key,req);
   if(dirtyTimer!==null) clearTimeout(dirtyTimer);
-  dirtyTimer=null; dirty.clear(); chunks.clear(); empty.clear();
+  dirtyTimer=null; dirty.clear(); chunks.clear(); empty.clear(); halos.clear();
   gen=nextGen;
 }
 
@@ -2325,6 +2352,14 @@ self.onmessage = (event) => {
       self.postMessage({type:'error',key,gen:msg.gen,requestId:request.id,message:String(err?.stack||err)});
       removeRequest(key,request);
     });
+  } else if(msg.type==='halo' && msg.gen===gen) {
+    const key=chunkKey(msg.dim,msg.cx,msg.cz);
+    if(!chunks.has(key) && !halos.has(key)) {
+      halos.set(key,{cx:msg.cx,cz:msg.cz,dim:msg.dim,halo:msg.halo});
+      trimChunks();
+      if(msg.halo) scheduleNeighbors(msg.cx,msg.cz,msg.dim);
+      wakeWaiters();
+    }
   } else if(msg.type==='remove') {
     const request=active.get(msg.key);
     if(request && request.gen===msg.gen && request.id===msg.requestId) {
