@@ -544,24 +544,33 @@ function makeReadCtx(ch) {
         ? ch : chunks.get(chunkKey(ch.dim, ch.cx + ix, ch.cz + iz)) || null;
     }
   }
+  // Palettes belong to their chunk. Translate neighbor codes into a temporary
+  // context namespace; keep the compact 16-bit on-disk/cache representation.
+  const fields = ['full', 'cover', 'cat', 'shapes', 'keys'];
+  const meta = Object.fromEntries(fields.map(f => [f, Array.from(ch[f])]));
+  const offsets = nbr.map(t => {
+    if (!t || t === ch) return 0;
+    const offset = meta.keys.length;
+    for (const f of fields) for (const value of t[f]) meta[f].push(value);
+    return offset;
+  });
+  const translate = (code, offset) => code ? ((code >>> 12) << 16) | (offset + (code & 4095)) : 0;
   const at = (ax, ay, az) => {
-    if (ax >= 0 && ax < 16 && az >= 0 && az < 16 && ay >= Y_MIN && ay <= Y_MAX) {
-      return codes[(ay - Y_MIN) * 256 + (az << 4) + ax];
-    }
     if (ay < Y_MIN || ay > Y_MAX) return 0;
-    const t = nbr[(ax < 0 ? 0 : ax > 15 ? 2 : 1) * 3 + (az < 0 ? 0 : az > 15 ? 2 : 1)];
-    return t ? t.codes[(ay - Y_MIN) * 256 + (((az + 16) & 15) << 4) + ((ax + 16) & 15)] : 0;
+    if (ax >= 0 && ax < 16 && az >= 0 && az < 16) {
+      return translate(codes[(ay - Y_MIN) * 256 + (az << 4) + ax], 0);
+    }
+    const i = (ax < 0 ? 0 : ax > 15 ? 2 : 1) * 3 + (az < 0 ? 0 : az > 15 ? 2 : 1);
+    const t = nbr[i];
+    return t ? translate(t.codes[(ay - Y_MIN) * 256 + (((az + 16) & 15) << 4) + ((ax + 16) & 15)], offsets[i]) : 0;
   };
-  return {
-    at, tiles: ch.tiles, tintPacked: ch.tintPacked, cut: ch.cut,
-    full: ch.full, cover: ch.cover, cat: ch.cat, shapes: ch.shapes,
-    keys: ch.keys, axes: ch.axes,
-  };
+  return { at, tiles: ch.tiles, tintPacked: ch.tintPacked, cut: ch.cut,
+    ...meta, axes: ch.axes };
 }
 
 // ---------------------------------------------------------------- buffers
 // Vértice empaquetado en 3 uint32 (12 bytes):
-//   [0] posición: x (9 bits, 1/16 bloque) | z (9 bits) | y+64 (13 bits)
+//   [0] posición: x+1 (9 bits, 1/16 bloque) | z+1 (9 bits) | y+64 (13 bits)
 //   [1] uv: tile (12 bits) | u (4) | v (4) | shade (8)
 //   [2] tinte rgb (8 bits por canal)
 // Los índices no se guardan: todo quad usa 0,1,2, 0,2,3 sobre su base, así que
@@ -586,7 +595,7 @@ class MeshBuf {
     const yi = Math.round((y + 64) * 16);
     const zi = Math.round(z * 16);
     const shadeB = Math.max(0, Math.min(255, Math.round(shade * 255)));
-    a[p] = xi | (zi << 9) | (yi << 18);
+    a[p] = (xi + 16) | ((zi + 16) << 9) | (yi << 18);
     a[p + 1] = (tile < 0 ? 0 : tile) | (Math.round(u * 15) << 12) |
       (Math.round(v * 15) << 16) | (shadeB << 20);
     a[p + 2] = (Math.round(r * 255) & 255) | ((Math.round(g * 255) & 255) << 8) |
@@ -599,7 +608,7 @@ class MeshBuf {
     let p = this.nv * 3;
     if (p + 3 > this.verts.length) this._growV();
     const a = this.verts;
-    a[p] = xi | (zi << 9) | (yi << 18);
+    a[p] = (xi + 16) | ((zi + 16) << 9) | (yi << 18);
     a[p + 1] = uvShade;
     a[p + 2] = color;
     this.nv++;
@@ -772,10 +781,10 @@ const GREEDY_POS = [0, 0, 0];
 // ¿La cara f queda tapada por el bloque vecino? Solo un cubo completo tapa
 // todas; una losa tapa la mitad exacta que ocupa (su cara plana).
 function faceHidden(ctx, ncode, group, f) {
-  const ng = ncode >>> 12;
+  const ng = ncode >>> 16;
   if (ng === group && group !== G_SOLID) return true;
   if (ng !== G_SOLID) return false;
-  return (ctx.cover[ncode & 0xFFF] & (1 << FACE_OPPOSITE[f])) !== 0;
+  return (ctx.cover[ncode & 0xFFFF] & (1 << FACE_OPPOSITE[f])) !== 0;
 }
 
 function emitCube(ctx, mesh, x, y, z, idx, group, orient = 0) {
@@ -799,7 +808,7 @@ function emitCube(ctx, mesh, x, y, z, idx, group, orient = 0) {
       if (k === 4) continue;
       const o = aoOff + k * 3;
       AO_SCRATCH[k] = (at(x + FACE_AO_OFF[o], y + FACE_AO_OFF[o + 1],
-        z + FACE_AO_OFF[o + 2]) >>> 12) === G_SOLID ? 1 : 0;
+        z + FACE_AO_OFF[o + 2]) >>> 16) === G_SOLID ? 1 : 0;
     }
     for (let c = 0; c < 4; c++) {
       const packed = FACE_AO_IDX[f * 4 + c];
@@ -835,7 +844,7 @@ function recordCube(ctx, x, y, z, idx, group, orient, baseY) {
       if (k === 4) continue;
       const o = aoOff + k * 3;
       AO_SCRATCH[k] = (at(x + FACE_AO_OFF[o], y + FACE_AO_OFF[o + 1],
-        z + FACE_AO_OFF[o + 2]) >>> 12) === G_SOLID ? 1 : 0;
+        z + FACE_AO_OFF[o + 2]) >>> 16) === G_SOLID ? 1 : 0;
     }
     let aoPacked = 0;
     for (let c = 0; c < 4; c++) {
@@ -1043,7 +1052,7 @@ function codeAt(ctx, x, y, z, side) {
 }
 
 function isFullCode(ctx, code) {
-  return code !== 0 && (code >>> 12) === G_SOLID && ctx.full[code & 0xFFF] === 1;
+  return code !== 0 && (code >>> 16) === G_SOLID && ctx.full[code & 0xFFFF] === 1;
 }
 
 // Vecino que cuenta como "pared" para orientar puertas: cubo completo u otra
@@ -1051,7 +1060,7 @@ function isFullCode(ctx, code) {
 function isWallish(ctx, code) {
   if (!code) return false;
   if (isFullCode(ctx, code)) return true;
-  const idx = code & 0xFFF;
+  const idx = code & 0xFFFF;
   const sh = ctx.shapes[idx];
   if (sh && (sh.k === 'door' || sh.k === 'fence' || sh.k === 'wall' ||
     sh.k === 'gate' || sh.k === 'pane' || sh.k === 'bars')) return true;
@@ -1074,7 +1083,7 @@ function emitDoor(ctx, mesh, x, y, z, idx, group, shape) {
     // En Bedrock la mitad superior guarda a menudo una dirección volteada:
     // manda la inferior para que las dos mitades queden alineadas.
     const low = ctx.at(x, y - 1, z);
-    const ls = low ? ctx.shapes[low & 0xFFF] : null;
+    const ls = low ? ctx.shapes[low & 0xFFFF] : null;
     if (ls && ls.k === 'door' && !ls.upper) {
       open = ls.open; hinge = ls.hinge; dir = ls.dir;
       wy = y - 1; // la pared se mide en la mitad inferior
@@ -1125,7 +1134,7 @@ function emitFence(ctx, mesh, x, y, z, idx, group) {
   for (let side = 0; side < 4; side++) {
     const code = codeAt(ctx, x, y, z, side);
     if (!code) continue;
-    const nidx = code & 0xFFF;
+    const nidx = code & 0xFFFF;
     if (!(ctx.cat[nidx] === 1 || ctx.cat[nidx] === 5 || ctx.full[nidx])) continue;
     if (side === 0) {
       emitBox(ctx, mesh, x, y, z, idx, group, ...box(10 / 16, 6 / 16, 7 / 16, 1, 9 / 16, 9 / 16));
@@ -1146,7 +1155,7 @@ function emitFence(ctx, mesh, x, y, z, idx, group) {
 // Clave del bloque vecino (sin espacio de nombres) o '' si es aire.
 function keyAt(ctx, x, y, z, side) {
   const code = codeAt(ctx, x, y, z, side);
-  return code ? ctx.keys[code & 0xFFF] || '' : '';
+  return code ? ctx.keys[code & 0xFFFF] || '' : '';
 }
 
 // Bloques a los que el cable de redstone se conecta visualmente.
@@ -1176,11 +1185,11 @@ function emitWire(ctx, mesh, x, y, z, idx, group) {
   for (let side = 0; side < 4; side++) {
     const code = codeAt(ctx, x, y, z, side);
     if (!code) continue;
-    const nkey = ctx.keys[code & 0xFFF] || '';
+    const nkey = ctx.keys[code & 0xFFFF] || '';
     if (nkey === 'redstone_wire' || isRedstoneComponent(nkey)) { conn[side] = 1; continue; }
     if (!isFullCode(ctx, code)) continue;
     const above = codeAt(ctx, x, y + 1, z, side);
-    const akey = above ? ctx.keys[above & 0xFFF] || '' : '';
+    const akey = above ? ctx.keys[above & 0xFFFF] || '' : '';
     if (akey === 'redstone_wire') up[side] = 1;
     else if (!isFullCode(ctx, above)) conn[side] = 1;
   }
@@ -1437,7 +1446,7 @@ function emitWall(ctx, mesh, x, y, z, idx, group, shape) {
       const code = codeAt(ctx, x, y, z, side);
       c = 0;
       if (code) {
-        const nidx = code & 0xFFF;
+        const nidx = code & 0xFFFF;
         if (ctx.cat[nidx] === 2 || ctx.full[nidx]) c = 2;
       }
     }
@@ -1482,7 +1491,7 @@ function emitPane(ctx, mesh, x, y, z, idx, group) {
   for (let side = 0; side < 4; side++) {
     const code = codeAt(ctx, x, y, z, side);
     if (!code) continue;
-    const nidx = code & 0xFFF;
+    const nidx = code & 0xFFFF;
     const c = ctx.cat[nidx];
     if (!(c === 3 || c === 4 || ctx.full[nidx])) continue;
     if (side === 0) emitBox(ctx, mesh, x, y, z, idx, group, ...box(9 / 16, 0, 7 / 16, 1, 1, 9 / 16));
@@ -1637,7 +1646,7 @@ function emitWallPlant(ctx, mesh, x, y, z, idx, group) {
     const [dx, dy, dz] = dirs[i];
     const code = ctx.at(x + dx, y + dy, z + dz);
     if (!code) continue;
-    const nidx = code & 0xFFF;
+    const nidx = code & 0xFFFF;
     if (!(ctx.full[nidx] || (own && ctx.cat[nidx] === own))) continue;
     any = true;
     const b0 = [0, 0, 0], b1 = [1, 1, 1];
@@ -1805,7 +1814,7 @@ function emitDripstone(ctx, mesh, x, y, z, idx, group, shape) {
   const w = thick === 'tip' ? 2 / 16 : thick === 'frustum' ? 4 / 16
     : thick === 'middle' ? 6 / 16 : 8 / 16;
   const aboveCode = ctx.at(x, y + 1, z);
-  const above = aboveCode ? ctx.shapes[aboveCode & 0xFFF] : null;
+  const above = aboveCode ? ctx.shapes[aboveCode & 0xFFFF] : null;
   const hanging = above && above.k === 'dripstone';
   const widths = [w, Math.max(2 / 16, w - 2 / 16), Math.max(1 / 16, w - 4 / 16)];
   const ws = hanging ? [...widths].reverse() : widths;

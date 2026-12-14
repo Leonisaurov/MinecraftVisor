@@ -72,9 +72,9 @@ out vec3 vColor;
 out float vDist;
 void main() {
   // posición empaquetada a 1/16 de bloque, con y desplazada 64
-  vec3 local = vec3(float(aPos & 511u),
+  vec3 local = vec3(float(aPos & 511u) - 16.0,
                     (float((aPos >> 18) & 8191u) - 1024.0),
-                    float((aPos >> 9) & 511u)) / 16.0;
+                    float((aPos >> 9) & 511u) - 16.0) / 16.0;
   vec3 world = local + uOffset;
   gl_Position = uViewProj * vec4(world, 1.0);
   // origen del tile calculado una vez por vértice, no por fragmento
@@ -90,7 +90,7 @@ void main() {
 }`;
 
 const WORLD_FS_COMMON = `#version 300 es
-precision mediump float;
+precision highp float;
 flat in vec2 vTilePos;
 flat in float vRepU;
 flat in float vRepV;
@@ -108,10 +108,13 @@ uniform vec3 uFogColor;
 out vec4 outColor;
 void main() {
   // centro de téxel dentro del tile, con repetición para quads fusionados
-  vec2 local = fract(vLocal * vec2(vRepU, vRepV));
+  vec2 repeatUV = vLocal * vec2(vRepU, vRepV);
+  vec2 local = vec2(vRepU > 1.0 ? fract(repeatUV.x) : vLocal.x,
+                    vRepV > 1.0 ? fract(repeatUV.y) : vLocal.y);
   vec2 texel = local * (uTile - 1.0) + 0.5;
   vec2 uv = (vTilePos + texel) / uAtlasSize;
-  vec4 tex = texture(uAtlas, uv);
+  vec2 scale = (uTile - 1.0) / uAtlasSize;
+  vec4 tex = textureGrad(uAtlas, uv, dFdx(repeatUV) * scale, dFdy(repeatUV) * scale);
 `;
 
 // Pase opaco: SIN discard para no perder el early-z (clave en GPU móvil).
@@ -445,7 +448,7 @@ export class Renderer {
   }
 
   static chunkKey(cx, cz) {
-    return (cx + 32768) * 65536 + (cz + 32768);
+    return `${cx},${cz}`;
   }
 
   static VIS_THROTTLE = 180;
@@ -520,7 +523,7 @@ export class Renderer {
     };
     const push = (cx, cz, sy) => {
       const key = Renderer.chunkKey(cx, cz);
-      const qk = key * 24 + sy;
+      const qk = `${key},${sy}`;
       if (queued.has(qk)) return;
       queued.add(qk);
       mark(cx, cz, sy);

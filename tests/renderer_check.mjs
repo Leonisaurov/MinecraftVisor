@@ -87,3 +87,5 @@ if (!ok2) {
   process.exit(1);
 }
 console.log('OK renderer: rangos opaco/cutout/líquido, cielo y culling por sección');
+
+if (Renderer.chunkKey(0,65536) === Renderer.chunkKey(1,0)) throw Error('chunk key collision');

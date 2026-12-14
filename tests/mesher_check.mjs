@@ -206,9 +206,9 @@ for (let q = 0; q < vbuf.length / 12; q++) {
     const o = q * 12 + i * 3;
     const pos = vbuf[o], uv = vbuf[o + 1];
     quad.push({
-      x: (pos & 511) / 16,
+      x: ((pos & 511) - 16) / 16,
       y: (((pos >> 18) & 8191) - 1024) / 16,
-      z: ((pos >> 9) & 511) / 16,
+      z: (((pos >> 9) & 511) - 16) / 16,
       tile: uv & 4095,
       u: (uv >> 12) & 15,
       v: (uv >> 16) & 15,
@@ -563,6 +563,23 @@ ok(strawPillowTop.length > 0 && strawPillowTop.some((q) => {
   const us = new Set(vals(q, 'u'));
   return us.has(2) && us.has(6);
 }), 'cama de paja (cabecera): falta la almohada con su UV');
+
+// Distinct palettes across chunk boundaries: the same index is not the same block.
+async function boundary(cx, pal, place) {
+  chunkPayload = { x: cx, z: 0, dim: 0, sections: [section(0, pal, place)] };
+  send({ type: 'load', cx, cz: 0, dim: 0, key: `0:${cx},0`, gen: 1 });
+  const m = await nextMsg();
+  if (m.type !== 'mesh') throw Error(JSON.stringify(m));
+  return m;
+}
+await boundary(11, [B('air'), B('stone')], [[0,0,0,1]]);
+const hidden = await boundary(10, [B('air'), B('oak_slab'), B('stone')], [[15,0,0,2]]);
+ok(hidden.solid.quads === 5, 'neighbor stone must hide shared face despite different palette indices');
+await boundary(21, [B('air'), B('oak_slab')], [[0,0,0,1]]);
+const exposed = await boundary(20, [B('air'), B('stone')], [[15,0,0,1]]);
+ok(exposed.solid.quads === 6, 'partial neighbor must not hide full stone face');
+const lily = await boundary(30, [B('air'), B('waterlily')], [[0,0,0,1]]);
+ok(lily.solid.quads > 0 && lily.liquid.quads === 0, 'waterlily must use plant geometry');
 
 // ---------------------------------------------------------------- resultado
 if (fails.length) {

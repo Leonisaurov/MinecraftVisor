@@ -180,8 +180,8 @@ const TINTS = {
 const PLANT = /short_grass|tall_grass|^fern|vine|glow_lichen|lily_pad|sugar_cane|^reeds|bamboo|wheat|carrots|potatoes|beetroots|sapling|azalea|mangrove_roots|^bush$|moss|pink_petals|torchflower|pitcher|big_dripleaf|small_dripleaf|cave_vines|hanging_roots|spore_blossom|nether_sprouts|crimson_roots|warped_roots|weeping_vines|twisting_vines|seagrass|kelp|sunflower|lilac|rose_bush|peony/;
 
 function groupOf(key) {
-  if (/water|bubble_column/.test(key)) return 'water';
-  if (/lava/.test(key)) return 'lava';
+  if (/^(water|flowing_water|bubble_column)$/.test(key)) return 'water';
+  if (/^(lava|flowing_lava)$/.test(key)) return 'lava';
   if (/leaves/.test(key)) return 'leaves';
   if (/glass/.test(key)) return 'glass';
   if (/ice$/.test(key)) return 'ice';
@@ -247,7 +247,7 @@ export function appearance(name, states) {
   const group = groupOf(key);
   const cross = !air && (crossCategory(key) ||
     (group === 'solid' && alpha < 0.5 && !STRUCTURAL.test(key)));
-  const liquid = /water|lava/.test(key) && !/waterlily|lily/.test(key);
+  const liquid = group === 'water' || group === 'lava';
   const opaque = !air && !cross && group === 'solid';
   let tiles = air ? [-1, -1, -1]
     : entry ? [entry[0], entry[1], entry[2]] : defaultTiles(group, key);
