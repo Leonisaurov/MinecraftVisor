@@ -1,4 +1,4 @@
-import { actorYaw, eligibleEntity } from './entity_models.js';
+import { actorYaw, eligibleEntity, packActorInstance, ENTITY_INSTANCE_FLOATS, MAX_ENTITY_INSTANCES } from './entity_models.js';
 import { AtlasAnimator } from './atlas_animation.js';
 import { buildLodMesh, lodRuns, lodIndices, lodSkirtRuns, lodMask, lodCube, buildLodVegetation, lodTreeTier, TREE_STRIDE, worldLodRuns } from './lod.js';
 // Renderer WebGL2: mallas de chunks, cielo degradado, niebla y cámara.
@@ -200,16 +200,16 @@ layout(location=0) in vec3 aPosition;
 layout(location=1) in vec2 aUV;
 layout(location=2) in float aShade;
 uniform mat4 uViewProj;
-uniform vec3 uOffset;
+layout(location=3) in vec3 aOffset;
+layout(location=4) in vec2 aYaw;
+layout(location=5) in float aScale;
 uniform vec3 uCam;
-uniform vec2 uYaw;
-uniform float uScale;
 out vec2 vUV;
 out float vShade;
 out float vDist;
 void main(){
-  vec3 q=aPosition*uScale;
-  vec3 p=vec3(uYaw.x*q.x+uYaw.y*q.z,q.y,-uYaw.y*q.x+uYaw.x*q.z)+uOffset;
+  vec3 q=aPosition*aScale;
+  vec3 p=vec3(aYaw.x*q.x+aYaw.y*q.z,q.y,-aYaw.y*q.x+aYaw.x*q.z)+aOffset;
   gl_Position=uViewProj*vec4(p,1.0);vUV=aUV;vShade=aShade;vDist=length(p-uCam);
 }`;
 const ENTITY_FS=`#version 300 es
@@ -341,7 +341,8 @@ export class Renderer {
     this.prog = program(gl, WORLD_VS, WORLD_FS);
     this.cutoutProg = program(gl, WORLD_VS, WORLD_FS_CUTOUT);
     this.skyProg = program(gl, SKY_VS, SKY_FS);
-    this.entityModels=new Map();this.entityVersion=0;this.entityProg=null;
+    this.entityModels=new Map();this.entityVersion=0;this.entityProg=null;this.entityInstanceVbo=null;
+    this.entityInstanceData=new Float32Array(MAX_ENTITY_INSTANCES*ENTITY_INSTANCE_FLOATS);
     this.lodTiles = new Map();
     this.lodVersion = 0;
     this.lodEbo=null;
@@ -634,7 +635,7 @@ export class Renderer {
     const gl=this.gl;
     if(!this.entityProg){
       this.entityProg=program(gl,ENTITY_VS,ENTITY_FS);
-      this.entityLoc=Object.fromEntries(['uViewProj','uOffset','uCam','uYaw','uScale','uTexture','uFogColor','uFogNear','uFogFar']
+      this.entityLoc=Object.fromEntries(['uViewProj','uCam','uTexture','uFogColor','uFogNear','uFogFar']
         .map(k=>[k,gl.getUniformLocation(this.entityProg,k)]));
     }
     const old=this.entityModels.get(id);
@@ -643,6 +644,13 @@ export class Renderer {
     gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,vbo);gl.bufferData(gl.ARRAY_BUFFER,mesh.vertices,gl.STATIC_DRAW);
     for(const [index,size,offset] of [[0,3,0],[1,2,12],[2,1,20]]){
       gl.enableVertexAttribArray(index);gl.vertexAttribPointer(index,size,gl.FLOAT,false,24,offset);
+    }
+    if(!this.entityInstanceVbo){
+      this.entityInstanceVbo=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,this.entityInstanceVbo);
+      gl.bufferData(gl.ARRAY_BUFFER,this.entityInstanceData.byteLength,gl.DYNAMIC_DRAW);
+    }else gl.bindBuffer(gl.ARRAY_BUFFER,this.entityInstanceVbo);
+    for(const [index,size,offset] of [[3,3,0],[4,2,12],[5,1,20]]){
+      gl.enableVertexAttribArray(index);gl.vertexAttribPointer(index,size,gl.FLOAT,false,24,offset);gl.vertexAttribDivisor(index,1);
     }
     gl.bindVertexArray(null);
     gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,tex);
@@ -656,9 +664,9 @@ export class Renderer {
   }
   entityModelFor(e){return eligibleEntity(e)?this.entityModels.get(e.id)||null:null;}
   entityModelStats(){
-    return {models:this.entityModels.size,bytes:[...this.entityModels.values()].reduce((n,m)=>n+m.bytes,0)};
+    return {models:this.entityModels.size,bytes:[...this.entityModels.values()].reduce((n,m)=>n+m.bytes,0),instanceBufferBytes:this.entityInstanceVbo?this.entityInstanceData.byteLength:0};
   }
-  drawEntityModels(entities,camera,common,originX,originZ,fwd,twoSided=true){
+  drawEntityModels(entities,camera,common,originX,originZ,fwd,twoSided=true,instanced=true){
     const gl=this.gl;
     if(!entities?.length||!this.entityModels.size)return {draws:0,triangles:0,count:0};
     const candidates=[];
@@ -675,23 +683,32 @@ export class Renderer {
     gl.uniformMatrix4fv(u.uViewProj,false,common.viewProj);gl.uniform3f(u.uCam,...common.eye);
     gl.uniform3f(u.uFogColor,...common.fogColor);gl.uniform1f(u.uFogNear,common.fogNear);gl.uniform1f(u.uFogFar,common.fogFar);
     gl.uniform1i(u.uTexture,0);
-    let draws=0,triangles=0,count=0;
-    for(const {e,m,scale} of candidates.slice(0,128)){
-      gl.uniform3f(u.uOffset,e.x-originX,e.y,e.z-originZ);
-      gl.uniform2f(u.uYaw,...actorYaw(e.yaw));gl.uniform1f(u.uScale,scale);
-      gl.bindTexture(gl.TEXTURE_2D,m.tex);gl.bindVertexArray(m.vao);
-      if(!twoSided||!m.twoSidedCount){
-        gl.drawArrays(gl.TRIANGLES,0,m.count);draws++;
-      }else{
-        if(m.singleCount){gl.drawArrays(gl.TRIANGLES,0,m.singleCount);draws++;}
-        gl.disable(gl.CULL_FACE);
-        gl.drawArrays(gl.TRIANGLES,m.singleCount,m.twoSidedCount);draws++;
-        gl.enable(gl.CULL_FACE);
-      }
-      triangles+=m.count/3;count++;
+    let draws=0,triangles=0,count=0,uploadBytes=0;
+    const selected=candidates.slice(0,MAX_ENTITY_INSTANCES),groups=new Map();
+    for(const item of selected){
+      // Preserve the nearest-128 selection before grouping; the alpha-test
+      // pass is opaque, and depth testing resolves inter-model visibility.
+      if(!groups.has(item.m))groups.set(item.m,[]);
+      groups.get(item.m).push(item);
     }
+    const draw=(m,items)=>{
+      for(let i=0;i<items.length;i++)packActorInstance(this.entityInstanceData,i,items[i].e,originX,originZ,items[i].scale);
+      const packed=this.entityInstanceData.subarray(0,items.length*ENTITY_INSTANCE_FLOATS);
+      gl.bindBuffer(gl.ARRAY_BUFFER,this.entityInstanceVbo);gl.bufferSubData(gl.ARRAY_BUFFER,0,packed);
+      uploadBytes+=packed.byteLength;
+      gl.bindTexture(gl.TEXTURE_2D,m.tex);gl.bindVertexArray(m.vao);
+      const submit=(start,n)=>{gl.drawArraysInstanced(gl.TRIANGLES,start,n,items.length);draws++;};
+      if(!twoSided||!m.twoSidedCount)submit(0,m.count);
+      else{
+        if(m.singleCount)submit(0,m.singleCount);
+        gl.disable(gl.CULL_FACE);submit(m.singleCount,m.twoSidedCount);gl.enable(gl.CULL_FACE);
+      }
+      triangles+=m.count/3*items.length;count+=items.length;
+    };
+    if(instanced)for(const [m,items] of groups)draw(m,items);
+    else for(const item of selected)draw(item.m,[item]);
     gl.bindTexture(gl.TEXTURE_2D,this.atlasTex);
-    return {draws,triangles,count};
+    return {draws,triangles,count,uploadBytes,groups:groups.size};
   }
 
   setLodTile(tile, colors) {
@@ -896,7 +913,7 @@ export class Renderer {
         last.lodRadius===lodRadius && last.nearRadius===nearRadius && last.nearFar===nearFar && last.lodVersion===this.lodVersion && last.lodVegetation===lodVegetation && last.lodSkirts===lodSkirts && last.lodAdaptive===lodAdaptive && last.lodWorldSides===lodWorldSides &&
         last.fc0 === fogColor[0] && last.fc1 === fogColor[1] && last.fc2 === fogColor[2] &&
         last.w === width && last.h === height && last.res === this.resScale &&
-        last.vis === this._visVersion && last.atlas === this._atlasVersion && last.entities===opts.entities && last.entityVersion===this.entityVersion && last.entityTwoSided===(opts.entityTwoSided!==false)) {
+        last.vis === this._visVersion && last.atlas === this._atlasVersion && last.entities===opts.entities && last.entityVersion===this.entityVersion && last.entityTwoSided===(opts.entityTwoSided!==false) && last.entityInstanced===(opts.entityInstanced!==false)) {
       return this._lastInfo;
     }
     const submitStart = performance.now();
@@ -1116,7 +1133,7 @@ export class Renderer {
       }
     }
 
-    const entityInfo=this.drawEntityModels(opts.entities,camera,common,originX,originZ,fwd,opts.entityTwoSided!==false);
+    const entityInfo=this.drawEntityModels(opts.entities,camera,common,originX,originZ,fwd,opts.entityTwoSided!==false,opts.entityInstanced!==false);
     // cielo al final del pase opaco: con test de profundidad solo rellena los
     // píxeles sin geometría, ahorrando el fill-rate de un pase a pantalla completa
     gl.depthMask(false);
@@ -1178,13 +1195,13 @@ export class Renderer {
     gl.enable(gl.CULL_FACE);
     gl.bindVertexArray(null);
     const info = { visible: visible.length, total: this.chunks.size,
-      drawCalls: drawCalls + lodDraws + entityInfo.draws + 1, entityDraws:entityInfo.draws, entityCount:entityInfo.count, entityTriangles:entityInfo.triangles, submittedQuads, lodDraws, lodTriangles, lodSkirtTriangles, lodVegetationTriangles, lodFarTrees, lodWorldSideTriangles, cpuSubmitMs: performance.now() - submitStart };
+      drawCalls: drawCalls + lodDraws + entityInfo.draws + 1, entityDraws:entityInfo.draws, entityCount:entityInfo.count, entityInstanceUploadBytes:entityInfo.uploadBytes||0, entityGroups:entityInfo.groups||0, entityTriangles:entityInfo.triangles, submittedQuads, lodDraws, lodTriangles, lodSkirtTriangles, lodVegetationTriangles, lodFarTrees, lodWorldSideTriangles, cpuSubmitMs: performance.now() - submitStart };
     this._lastDraw = {
       x: camera.x, y: camera.y, z: camera.z, yaw: camera.yaw, pitch: camera.pitch,
       fov, far, fog: fogOn, max: maxChunks, sectionCull, lodRadius,nearRadius,nearFar,lodVersion:this.lodVersion,lodVegetation,lodSkirts,lodAdaptive,lodWorldSides,
       fc0: fogColor[0], fc1: fogColor[1], fc2: fogColor[2],
       w: width, h: height, res: this.resScale,
-      vis: this._visVersion, atlas: this._atlasVersion, entities:opts.entities, entityVersion:this.entityVersion, entityTwoSided:opts.entityTwoSided!==false,
+      vis: this._visVersion, atlas: this._atlasVersion, entities:opts.entities, entityVersion:this.entityVersion, entityTwoSided:opts.entityTwoSided!==false, entityInstanced:opts.entityInstanced!==false,
     };
     this._lastInfo = info;
     return info;

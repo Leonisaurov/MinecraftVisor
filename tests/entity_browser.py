@@ -41,6 +41,33 @@ with sync_playwright() as pw:
     restore=sum(p!=(0,0,0) for p in ImageChops.difference(on,restored).getdata())
     report={"stats":stats,"changed_pixels":delta,"front_feet_pixels_before":front_feet_before,"front_feet_pixels_after":front_feet_after,"occluded_actor_pixel_difference":occlusion,"restored_pixel_difference":restore,"errors":errors,"source":"Mojang/bedrock-samples@8f675ac1018d3c170a8cc1027421275c7867ad2b","fixture":"synthetic actors, original geometry and texture"}
     (out/"entity.json").write_text(json.dumps(report,indent=2))
-    assert stats["entityModels"]["models"]==1 and stats["render"]["entityCount"]==4 and stats["render"]["entityDraws"]==8 and stats["render"]["entityTriangles"]==4*8*12
+    assert stats["entityModels"]["models"]==1 and stats["render"]["entityCount"]==4 and stats["render"]["entityDraws"]==2 and stats["render"]["entityTriangles"]==4*8*12
     assert delta>500 and front_feet_after>front_feet_before+10 and occlusion==0 and restore==0 and not errors,report
+    # Stress the real renderer at the same pose with 100 repeated actors.
+    ab=page.evaluate("""() => {
+      const s=__visor.state,r=s.renderer,gl=r.gl,prev=r.resScale;r.resScale=1;
+      const actors=Array.from({length:100},(_,i)=>({id:'minecraft:chicken',x:1+(i%10)*1.4,y:1,z:1+Math.floor(i/10)*1.4,yaw:i*17}));
+      const cam={x:8,y:13,z:22,yaw:0,pitch:-.65};
+      const opts={far:s.radius*16+40,fov:s.fov,fog:s.fog,maxChunks:s.maxChunks,entities:actors,force:true};
+      const rows={individual:{samples:[]},instanced:{samples:[]}};
+      for(let i=0;i<6;i++)for(const enabled of i%2?[true,false]:[false,true]){
+        gl.finish();const t=performance.now();
+        const stats=r.render(cam,{...opts,entityInstanced:enabled});gl.finish();
+        rows[enabled?'instanced':'individual'].samples.push({...stats,syncMs:performance.now()-t});
+      }
+      for(const enabled of [false,true]){
+        r.render(cam,{...opts,entityInstanced:enabled});
+        rows[enabled?'instanced':'individual'].image=r.canvas.toDataURL('image/png');
+      }
+      r.resScale=prev;return rows;
+    }""")
+    for name,row in ab.items():
+        (out/("entity-"+name+".png")).write_bytes(base64.b64decode(row.pop("image").split(",",1)[1]))
+    a=ab["individual"]["samples"][0];b=ab["instanced"]["samples"][0]
+    assert a["entityCount"]==b["entityCount"]==100 and a["entityDraws"]==200 and b["entityDraws"]==2
+    assert a["entityTriangles"]==b["entityTriangles"]==9600
+    images=[Image.open(out/("entity-"+name+".png")).convert("RGB") for name in ("individual","instanced")]
+    ab["pixel_difference"]=sum(p!=(0,0,0) for p in ImageChops.difference(*images).getdata())
+    (out/"entity-instancing.json").write_text(json.dumps(ab,indent=2))
+    assert ab["pixel_difference"]==0,ab["pixel_difference"]
     browser.close()

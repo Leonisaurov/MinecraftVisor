@@ -87,3 +87,10 @@ export function loadEntityImage(src){
     return Promise.reject(Error('invalid embedded entity texture'));
   return new Promise((resolve,reject)=>{const img=new Image();img.onload=()=>resolve(img);img.onerror=()=>reject(Error('invalid PNG'));img.src=src;});
 }
+
+// One compact record per actor, in the renderer's floating-origin space.
+export const ENTITY_INSTANCE_FLOATS=6, MAX_ENTITY_INSTANCES=128;
+export function packActorInstance(out,index,e,originX,originZ,scale){
+  const [c,s]=actorYaw(e.yaw);
+  out.set([e.x-originX,e.y,e.z-originZ,c,s,scale],index*ENTITY_INSTANCE_FLOATS);
+}

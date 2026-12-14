@@ -170,3 +170,24 @@ const adaptive=rt.render(rc,{far:550,nearRadius:6,lodRadius:32,force:true});
 if(detailed.lodVegetationTriangles!==36||adaptive.lodVegetationTriangles!==12||adaptive.lodFarTrees!==1)throw Error('adaptive vegetation accounting');
 if(!calls.some(c=>c[0]==='drawArraysInstanced'&&c[3]===36&&c[4]===1))throw Error('far draw not reduced');
 console.log('OK renderer: adaptive distant trees 36 -> 12 submitted triangles');
+
+// Actual submission path: the same geometry and two material ranges are
+// shared by repeated actors. Nearest budget is applied before grouping.
+const re=new Renderer(canvas,null);
+re.setAtlas({width:1280,height:420},{cols:64,tile:16,pad:2,pitch:20,width:1280,height:420});
+const em={vertices:new Float32Array(72*6),singleCount:36,twoSidedCount:36,radius:1};
+re.setEntityModel('test:a',em,{width:16,height:16});
+re.setEntityModel('test:b',em,{width:16,height:16});
+const actors=Array.from({length:140},(_,i)=>({id:i%2?'test:a':'test:b',x:8+(i%10)*.1,y:80,z:4-(i/10),yaw:i*10}));
+const ec={x:8,y:80,z:8,yaw:0,pitch:0};
+const separate=re.render(ec,{far:200,entities:actors,force:true,entityInstanced:false});
+calls.length=0;
+const grouped=re.render(ec,{far:200,entities:actors,force:true});
+if(separate.entityCount!==128||grouped.entityCount!==128||grouped.entityDraws!==4||separate.entityDraws!==256||
+   grouped.entityTriangles!==separate.entityTriangles||grouped.entityInstanceUploadBytes!==128*24)throw Error('entity instancing accounting');
+if(calls.filter(c=>c[0]==='drawArraysInstanced').length!==4)throw Error('entity instancing actual calls');
+const {packActorInstance}=await import('../web/entity_models.js');
+const instance=new Float32Array(6);
+packActorInstance(instance,0,{x:24000001.25,y:70,z:-24000002.5,yaw:0},24000000,-24000000,1);
+if(instance[0]!==1.25||instance[2]!==-2.5||instance[3]!==-1)throw Error('entity floating origin');
+console.log('OK entity renderer: nearest budget, shared instances, material ranges and floating origin');
