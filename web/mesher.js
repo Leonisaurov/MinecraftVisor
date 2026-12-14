@@ -1,6 +1,7 @@
 // Worker de meshing: convierte subchunks Bedrock en mallas de vértices.
 import { loadTextureAssets, appearance, voxelShape, variantKey, blockGeometry } from './textures.js';
 import { sectionLinks } from './visibility.js';
+import { decodeBiomeSampler, decodeColorTable, makeTintSampler } from './biome_tint.js';
 import { decodeBinaryChunk } from './chunk_binary.js';
 import { makeHalo, haloAt } from './halo.js';
 import { blockEmission, buildLightField, lightMultiplier, lightShade } from './lighting.js';
@@ -50,7 +51,7 @@ function flushDirty() {
   if(key===undefined) {dirtySince=0;return;}
   dirty.delete(key);
   const req=active.get(key), ch=chunks.get(key);
-  if(req?.meshed && ch && current(key,req)) meshChunk(ch,req.gen,req.id,true,req.lighting);
+  if(req?.meshed && ch && current(key,req)) meshChunk(ch,req.gen,req.id,true,req.lighting,req.biomeTint);
   if(dirty.size) dirtyTimer=setTimeout(flushDirty,0);
   else dirtySince=0;
 }
@@ -83,7 +84,8 @@ function trimChunks() {
   }
 }
 
-const assetsReady = loadTextureAssets().catch((err) => {
+let biomeColors=new Map();
+const assetsReady = Promise.all([loadTextureAssets(),fetch('assets/biome-colors.json').then(r=>{if(!r.ok)throw Error('HTTP '+r.status);return r.json();}).then(m=>{biomeColors=decodeColorTable(m);}).catch(()=>{})]).catch((err) => {
   self.postMessage({ type: 'error', message: 'texturas: ' + err.message });
 });
 
@@ -605,8 +607,10 @@ function decodeChunk(msg) {
   const tiles = new Int16Array(n * 3);
   const tints = new Float32Array(n * 9);
   const tintPacked = new Uint32Array(n * 3);
+  const biomeKinds=new Array(n),biomeMasks=new Uint8Array(n);
   for (let i = 0; i < n; i++) {
     const info = infos[i] || appearance(names[i]);
+    biomeKinds[i]=info.biomeKind;biomeMasks[i]=info.tintMask;
     tiles[i * 3] = Math.max(0, info.tiles[0]);
     tiles[i * 3 + 1] = Math.max(0, info.tiles[1]);
     tiles[i * 3 + 2] = Math.max(0, info.tiles[2]);
@@ -621,7 +625,7 @@ function decodeChunk(msg) {
       tintPacked[i * 3 + f] = r | (g << 8) | (b << 16);
     }
   }
-  return { cx: msg.cx, cz: msg.cz, dim: msg.dim | 0, decodeErrors: msg.decode_errors || [], names, keys, codes, occupied, overlays, tiles, tints, tintPacked, shapes, axes, full, cover, cat, cut, liquidHeights, emission };
+  return { cx: msg.cx, cz: msg.cz, dim: msg.dim | 0, decodeErrors: msg.decode_errors || [], names, keys, codes, occupied, overlays, tiles, tints, tintPacked, biomeKinds,biomeMasks,biomeAt:decodeBiomeSampler(msg.biomes), shapes, axes, full, cover, cat, cut, liquidHeights, emission };
 }
 
 function chunkKey(dim, cx, cz) { return dim + ':' + cx + ',' + cz; }
@@ -916,7 +920,7 @@ function emitCube(ctx, mesh, x, y, z, idx, group, orient = 0) {
     // tronco orientado: los anillos van en las caras perpendiculares a su eje
     const kind = orient ? (axis === orient - 1 ? 0 : 1) : face.kind;
     const tile = tiles[idx * 3 + kind];
-    const color = tintPacked[idx * 3 + kind];
+    const color = ctx.tintAt(idx,kind,x,y,z);
     const aoOff = f * 27;
     for (let k = 0; k < 9; k++) {
       if (k === 4) continue;
@@ -987,7 +991,7 @@ function recordCube(ctx, x, y, z, idx, group, orient, baseY) {
     const gi = f * 4096 + slice * 256 + ca * 16 + cb;
     const level=ctx.lightAt?Math.max(ctx.emission[idx]||0,ctx.lightAt(x+nx,y+ny,z+nz)):15;
     G_A[gi] = 0x80000000 | (tiles[idx * 3 + kind] & 4095) | (aoPacked << 12) | (cut << 20) | (level<<21);
-    G_B[gi] = tintPacked[idx * 3 + kind];
+    G_B[gi] = ctx.tintAt(idx,kind,x,y,z);
     G_WRITTEN[gWritten++] = gi;
   }
 }
@@ -1002,7 +1006,7 @@ function emitFaceQuad(ctx, mesh, x, y, z, idx, group, f, b0, b1, tileOverride, u
   const plane = sign > 0 ? b1[axis] : b0[axis];
   const kind = face.kind;
   const tile = tileOverride ? tileOverride[kind] : ctx.tiles[idx * 3 + kind];
-  const color = ctx.tintPacked[idx * 3 + kind];
+  const color = ctx.tintAt(idx,kind,x,y,z);
   const ta = TANGENTS[axis][0];
   const tb = TANGENTS[axis][1];
   const flip = axis === 0 ? sign < 0 : axis === 1 ? sign > 0 : sign < 0;
@@ -1167,7 +1171,7 @@ function emitGeo(ctx, mesh, x, y, z, idx, group, shape) {
         }
         const kind = face.kind;
         const tile = ctx.tiles[idx * 3 + kind];
-        const color = ctx.tintPacked[idx * 3 + kind];
+        const color = ctx.tintAt(idx,kind,x,y,z);
         const flip = axis === 0 ? sign < 0 : axis === 1 ? sign > 0 : sign < 0;
         const corners = flip ? CORNERS_CW : CORNERS_CCW;
         for (let c = 0; c < 4; c++) {
@@ -2185,7 +2189,7 @@ function emitRequested(ch, request) {
   if(!current(key,request)) return;
   request.meshed=true;
   dirty.delete(key);
-  meshChunk(ch,request.gen,request.id,false,request.lighting);
+  meshChunk(ch,request.gen,request.id,false,request.lighting,request.biomeTint);
 }
 
 function meshOrWait(ch, request, waitMask) {
@@ -2221,7 +2225,7 @@ function emitCross(ctx, mesh, x, y, z, idx, shape) {
   // la de abajo; una flor simple usa la lateral para ambas
   const face = shape && shape.upper !== undefined ? (shape.upper ? 0 : 2) : 1;
   const tile = ctx.tiles[idx * 3 + face];
-  const color = ctx.tintPacked[idx * 3 + face];
+  const color = ctx.tintAt(idx,face,x,y,z);
   const S = Math.SQRT1_2;
   for (let plane = 0; plane < 2; plane++) {
     const dx = (plane === 0 ? S : -S) * CROSS_HALF;
@@ -2254,13 +2258,14 @@ function shadeRange(mesh,first,level){
     mesh.verts[i]=(packed&~(255<<20))|(Math.round(shade*m)<<20);
   }
 }
-function meshChunk(ch, genId, requestId, remesh=false, lighting=false) {
+function meshChunk(ch, genId, requestId, remesh=false, lighting=false, biomeTint=false) {
   // buffers reutilizados entre chunks: mallar ya no reserva ~1 MB por chunk,
   // solo la copia exacta que se transfiere al hilo principal
   const solid = POOL_SOLID; solid.nv = 0;
   const cutouts = POOL_CUT; cutouts.nv = 0;
   const liquid = POOL_LIQUID; liquid.nv = 0;
   const ctx = makeReadCtx(ch);
+  ctx.tintAt=makeTintSampler(ch.tintPacked,ch.biomeKinds,ch.biomeMasks,biomeTint?ch.biomeAt:null,biomeColors);
   if(lighting)ctx.lightAt=buildLightField(ctx,ch.dim===0,Y_MIN,Y_MAX).at;
   // quads por sección y por buffer: permite dibujar solo lo visible
   // u32: una sección llena de piezas (vallas, muros) puede pasar de 65535 quads
@@ -2440,7 +2445,7 @@ self.onmessage = (event) => {
     if(msg.gen>gen) clearRequests(msg.gen);
     const key=msg.key || chunkKey(msg.dim|0,msg.cx,msg.cz);
     if(active.has(key)) removeRequest(key,active.get(key));
-    const request={id:msg.requestId,gen:msg.gen,controller:new AbortController(),meshed:false,lighting:msg.lighting===true};
+    const request={id:msg.requestId,gen:msg.gen,controller:new AbortController(),meshed:false,lighting:msg.lighting===true,biomeTint:msg.biomeTint===true};
     active.set(key,request);
     handleLoad(msg,request).catch(err=>{
       if(!current(key,request)) return;

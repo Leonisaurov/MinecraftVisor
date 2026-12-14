@@ -28,6 +28,7 @@ jobs:
           node tests/lod_check.mjs
           node tests/lighting_check.mjs
           node tests/atlas_animation_check.mjs
+          node tests/biome_tint_check.mjs
       - name: Archive exact source revision
         run: git archive --format=zip --output=visor-source.zip HEAD
       - uses: actions/upload-artifact@v4

@@ -285,6 +285,10 @@ class WorldSource:
         result = {"x": cx, "z": cz, "dim": dim, "sections": sections}
         if decode_errors:
             result["decode_errors"] = decode_errors
+        from .biome_data import biome_wire
+        biome = biome_wire(self.biomes(cx,cz,dim))
+        if biome is not None:
+            result["biomes"] = biome
         return result
 
     def biomes(self, cx: int, cz: int, dim: int = 0):

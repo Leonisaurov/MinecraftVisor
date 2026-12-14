@@ -285,3 +285,11 @@ MCVISOR_READER=amulet python3.14 -m visor.server --world /ruta/mundo.mcworld
 ```
 
 El backend alternativo copia el directorio `db` a un temporal antes de abrirlo con la biblioteca nativa; requiere espacio adicional y que el juego/servidor haya cerrado el mundo para obtener una instantánea coherente. No abre el original para escritura. Subchunks persistentes v8/v9, múltiples capas, level.dat y actores NBT little-endian. Versiones anteriores y paletas runtime se reportan como no soportadas; no se declara compatibilidad total. El modo seed sigue sin requerir esta biblioteca. La CI usa [Parkour Sample World de Microsoft](https://github.com/microsoft/minecraft-samples/tree/5e04b6f719c316b0611f569af0cab7d6e9a2fb26/parkour_sample_world) como referencia externa, sin incorporar sus datos al repositorio.
+
+### Tintes de biomas guardados (optativo)
+Activa «Tintes de bioma guardado (pack)». La tabla inicial contiene los colores de agua de las definiciones legado 1.20 de Mojang y no pretende coincidir con todas las versiones. Para un pack propio:
+
+```sh
+python tools/build_biome_colors.py --pack /ruta/resource_pack --ids /ruta/biome_id_map.json --out web/assets/biome-colors.json
+````
+El mapa de IDs debe corresponder a la versión del mundo. Se importan colores RGB fijos de hierba/follaje y agua, incluyendo el agua del formato legado; las referencias color_map se notifican y no se resuelven por aproximación. El modo no cambia la semilla procedural ni los LOD. Reinicia/recarga el visor después de cambiar la tabla. Ver [documentación Client Biomes](https://learn.microsoft.com/en-us/minecraft/creator/reference/content/clientbiomesreference/examples/clientbiomesoverview).

@@ -34,3 +34,12 @@ class TestBiomeData(unittest.TestCase):
         self.assertEqual(sample_biome(parse_data3d(bytes(512)+b"\xff"),0,-64,0)["status"],"missing")
         for raw in (b"x",bytes(512)+b"\x01",bytes(512)+b"\x0f"):
             with self.assertRaises(ValueError):parse_data3d(raw)
+
+    def test_wire_inheritance_and_unsigned_ids(self):
+        import json
+        from visor.biome_data import biome_wire
+        data=parse_data3d(bytes(512)+b"\x01"+struct.pack("<I",4294967295)+b"\xff")
+        wire=biome_wire(data)
+        self.assertEqual(wire["sections"],[{"bits":0,"palette":[4294967295],"words":""},{"ref":0}])
+        self.assertEqual(json.loads(json.dumps(wire)),wire)
+        self.assertIsNone(biome_wire({"format":"Data3D","error":"bad"}))

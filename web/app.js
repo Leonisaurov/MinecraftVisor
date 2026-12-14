@@ -36,6 +36,7 @@ const state = {
   biomeProbe:null, biomeKey:'', biomeNext:0,
   showEntities: true,
   fog: true,
+  biomeTint:false,
   animateTextures: false,
   lighting: false, // experimental local light reconstruction
   running: false,
@@ -573,7 +574,7 @@ function fetchChunk(cx, cz, key, gen) {
   state.requests.set(key, request);
   state.inflight++;
   worker.postMessage({
-    type: 'load', cx, cz, dim: state.dim, key, gen, requestId: request.id, waitMask: waitMaskOf(cx, cz), shareHalo: neighborWorkers(cx,cz,worker).size>0, lighting:state.lighting,
+    type: 'load', cx, cz, dim: state.dim, key, gen, requestId: request.id, waitMask: waitMaskOf(cx, cz), shareHalo: neighborWorkers(cx,cz,worker).size>0, lighting:state.lighting, biomeTint:state.biomeTint,
   });
 }
 
@@ -642,7 +643,7 @@ function saveSettings() {
       sens: state.sens, speed: state.speed, radius: state.radius,
       sprintMult: state.sprintMult,
       invertY: state.invertY, showEntities: state.showEntities,
-      fog: state.fog, smooth: state.smooth, lodRadius:state.lodRadius, lighting:state.lighting, animateTextures:state.animateTextures,
+      fog: state.fog, smooth: state.smooth, lodRadius:state.lodRadius, lighting:state.lighting, animateTextures:state.animateTextures, biomeTint:state.biomeTint,
     }));
   } catch { /* almacenamiento no disponible (modo privado) */ }
 }
@@ -661,6 +662,7 @@ function loadSettings() {
     if (typeof s.invertY === 'boolean') state.invertY = s.invertY;
     if (typeof s.showEntities === 'boolean') state.showEntities = s.showEntities;
     if ([0,16,24,32].includes(s.lodRadius)) state.lodRadius=s.lodRadius;
+    if(typeof s.biomeTint==='boolean')state.biomeTint=s.biomeTint;
     if (typeof s.animateTextures === 'boolean') state.animateTextures=s.animateTextures;
     if (typeof s.lighting === 'boolean') state.lighting=s.lighting;
     if (typeof s.fog === 'boolean') state.fog = s.fog;
@@ -1004,6 +1006,7 @@ function syncSettingsUI() {
   $('show-fog').checked = state.fog;
   $('world-lighting').checked=state.lighting;
   $('animate-textures').checked=state.animateTextures;
+  $('biome-tint').checked=state.biomeTint;
 }
 
 function resetSettings() {
@@ -1016,7 +1019,7 @@ function resetSettings() {
   state.smooth = true;
   state.showEntities = true;
   state.fog = true;
-  if(state.lighting){state.lighting=false;resetChunks();}
+  if(state.lighting||state.biomeTint){state.lighting=false;state.biomeTint=false;resetChunks();}
   state.animateTextures=false;state.renderer?.stopAnimations();
   state.maxChunks = maxChunksForRadius(state.radius);
   state.scanT = 0;
@@ -1249,6 +1252,7 @@ function bindViewerUI() {
     a.click();
   });
   $('animate-textures').addEventListener('change',e=>{state.animateTextures=e.target.checked;if(!state.animateTextures)state.renderer?.stopAnimations();saveSettings();});
+  $('biome-tint').addEventListener('change',e=>{state.biomeTint=e.target.checked;saveSettings();resetChunks();});
   $('world-lighting').addEventListener('change',e=>{state.lighting=e.target.checked;saveSettings();resetChunks();});
   $('show-fog').addEventListener('change', (e) => { state.fog = e.target.checked; saveSettings(); });
   $('btn-reset-settings').addEventListener('click', resetSettings);

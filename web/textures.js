@@ -277,10 +277,13 @@ export function appearance(name, states) {
     tint(TINTS.grass);
   }
   const [top, side, bottom] = faceTints;
+  // Only faces already classified as tintable can be overridden by a pack.
+  const biomeKind=group==='water'?'water':/leaves/.test(key)?'foliage':/^(grass|grass_block|short_grass|tall_grass|tallgrass|fern|large_fern)$/.test(key)?'grass':null;
   info = {
     name, key, air, cross, liquid, group, opaque, alpha,
     tiles,
     tints: [top, side, bottom],
+    biomeKind, tintMask,
     fallback: base,
   };
   TILE_CACHE.set(cacheKey, info);

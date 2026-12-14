@@ -83,3 +83,26 @@ def sample_biome(data,x,y,z):
     elif fmt in ("Data2D","Data2DLegacy"):
         return {**result,"status":"ok","id":data["ids"][x*16+z]}
     return {**result,"status":"missing","id":None}
+
+
+def biome_wire(data):
+    """Compact biome palette transport; preserve unknown sections and 32-bit IDs."""
+    import base64
+    fmt=data["format"]
+    if data.get("error") or fmt=="missing":return None
+    if fmt=="Data3D":
+        def encode(s):
+            if s is None:return None
+            words=struct.pack("<"+str(len(s["words"]))+"I",*s["words"])
+            return {"bits":s["bits"],"palette":s["palette"],"words":base64.b64encode(words).decode("ascii")}
+        # Reuse inherited sections by a reference to a previous section.
+        sections=[];seen={}
+        for s in data["sections"]:
+            if s is not None and id(s) in seen:sections.append({"ref":seen[id(s)]})
+            else:
+                if s is not None:seen[id(s)]=len(sections)
+                sections.append(encode(s))
+        return {"format":fmt,"bottom":data["bottom"],"sections":sections}
+    if fmt in ("Data2D","Data2DLegacy"):
+        return {"format":fmt,"ids":data["ids"]}
+    return None

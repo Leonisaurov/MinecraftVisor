@@ -34,6 +34,7 @@ const nextMsg = async () => { let m; do {m=await rawMsg();} while(m.remesh); ret
 let chunkPayload = null;
 globalThis.fetch = async (url) => {
   const u = String(url);
+  if (u === 'assets/biome-colors.json') return {ok:true,json:async()=>({version:1,colors:{1:{grass:'#ff0000',water:'#123456'},6:{grass:'#00ff00',water:'#abcdef'}}})};
   if (u === 'assets/block-tiles.json') return { ok: true, json: async () => blockTiles };
   if (u === 'assets/block-shapes.json') return { ok: true, json: async () => blockShapes };
   if (u === 'assets/block-geometry.json') return { ok: true, json: async () => blockGeometry };
@@ -743,6 +744,23 @@ for(const [oldName,newName] of [['seaLantern','sea_lantern'],['stone_slab2','sto
 }
 ok(JSON.stringify(appearance('minecraft:grass').tints)===JSON.stringify(appearance('minecraft:grass_block').tints),'historical grass tint');
 send({type:'clear',gen:10});
+
+// Same block/material, distinct saved biome: per-face tint must reach the
+// packed vertices and prevent greedy merging across the color boundary.
+const biomeIds=Array.from({length:256},(_,i)=>i<128?1:6);
+const biomeSec=section(0,[B('air'),B('grass_block'),B('water')],[[2,0,2,1],[12,0,2,1],[2,0,6,2],[12,0,6,2]]);
+chunkPayload={sections:[biomeSec],biomes:{format:'Data2D',ids:biomeIds}};
+send({type:'load',cx:140,cz:0,dim:0,key:'0:140,0',gen:10,requestId:701,biomeTint:true});
+const tinted=await nextMsg();
+const tintSet=m=>new Set(Array.from(new Uint32Array(m.vertices)).filter((_,i)=>i%3===2).map(v=>v&0xffffff));
+const grassColors=tintSet(tinted.solid),waterColors=tintSet(tinted.liquid);
+ok(grassColors.has(0x0000ff)&&grassColors.has(0x00ff00),'stored biome grass tints reach actual mesh');
+ok(waterColors.has(0x563412)&&waterColors.has(0xefcdab),'stored biome water tints reach actual mesh');
+send({type:'clear',gen:11});
+send({type:'load',cx:140,cz:0,dim:0,key:'0:140,0',gen:11,requestId:702});
+const untinted=await nextMsg();
+ok(!tintSet(untinted.solid).has(0x0000ff)&&!tintSet(untinted.liquid).has(0x563412),'disabled biome tint preserves static colors');
+send({type:'clear',gen:12});
 
 // ---------------------------------------------------------------- resultado
 if (fails.length) {

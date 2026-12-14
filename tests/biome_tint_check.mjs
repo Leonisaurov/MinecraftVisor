@@ -1,0 +1,14 @@
+import assert from 'node:assert/strict';
+import {decodeBiomeSampler,decodeColorTable,makeTintSampler} from '../web/biome_tint.js';
+const words=Buffer.alloc(512);const p=2*256+3*16+4;words.writeUInt32LE(1<<(p%32),Math.floor(p/32)*4);
+const at=decodeBiomeSampler({format:'Data3D',bottom:-4,sections:[{bits:1,palette:[1,6],words:words.toString('base64')},{ref:0},null]});
+assert.equal(at(2,-60,3),6);assert.equal(at(2,-44,3),6);assert.equal(at(2,-59,3),1);assert.equal(at(2,-28,3),null);
+assert.equal(decodeBiomeSampler({format:'Data3D',bottom:0,sections:[{ref:0}]}),null);
+const table=decodeColorTable({version:1,colors:{1:{water:'#44aff5'},6:{water:'#4c6559',grass:'#000000'}}});
+const tint=makeTintSampler([9,10,11,12,13,14],['water','grass'],[7,1],at,table);
+assert.equal(tint(0,0,2,-60,3),0x59654c);
+assert.equal(tint(0,0,2,-59,3),0xf5af44);
+assert.equal(tint(1,0,2,-60,3),0);
+assert.equal(tint(1,1,2,-60,3),13);
+assert.equal(tint(0,0,2,-28,3),9);
+console.log('OK biome tint: stored axes, inherited sections, RGB packing, masks and fallback');
