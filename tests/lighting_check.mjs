@@ -30,3 +30,5 @@ field=buildLightField(ctx,true,0,15);
 assert.equal(field.skyAt(2,14,2),14);
 assert.equal(field.skyAt(2,13,2),14);
 console.log('OK light: emitters, sky, shadow, attenuation, walls, halo and dimensions');
+
+assert.equal(blockEmission('minecraft:seaLantern'),15);

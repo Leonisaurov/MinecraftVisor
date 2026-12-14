@@ -2,7 +2,7 @@
 // A one-voxel halo is sampled from the same geometry context as the mesher.
 const EMITTERS=Object.freeze({
   torch:14,wall_torch:14,lantern:15,soul_torch:10,soul_lantern:10,
-  glowstone:15,sea_lantern:15,shroomlight:15,jack_o_lantern:15,lit_pumpkin:15,
+  glowstone:15,sea_lantern:15,seaLantern:15,shroomlight:15,jack_o_lantern:15,lit_pumpkin:15,
   lava:15,flowing_lava:15,fire:15,soul_fire:10,magma:3,magma_block:3,
   end_rod:14,beacon:15,lit_furnace:13,lit_blast_furnace:13,lit_smoker:13,
   lit_redstone_lamp:15,lit_redstone_ore:9,lit_deepslate_redstone_ore:9,

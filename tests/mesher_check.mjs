@@ -726,6 +726,24 @@ ok(nearShade>farShade&&farShade>=0,'torch produces attenuation on actual floor g
 ok(floorShade(unlitRoom,13.5,13.5)>farShade,'roof shadows darken actual mesh');
 send({type:'clear',gen:9});
 
+// Diagnostics from the saved-world reader must reach the UI for partial/empty data.
+chunkPayload={sections:[section(0,[B('air'),B('stone')],[[1,0,1,1]])],decode_errors:[{cy:1,error:'truncated'}]};
+send({type:'load',cx:130,cz:0,dim:0,key:'0:130,0',gen:9,requestId:601});
+const partial=await nextMsg();
+ok(partial.type==='mesh'&&partial.decodeErrors===1&&partial.solid.quads===6,'partial decode errors preserved');
+chunkPayload={sections:[],decode_errors:[{cy:1,error:'unsupported'}]};
+send({type:'load',cx:131,cz:0,dim:0,key:'0:131,0',gen:9,requestId:602});
+const unreadable=await nextMsg();
+ok(unreadable.type==='empty'&&unreadable.decodeErrors===1,'unreadable chunk has visible diagnostics');
+// Historical IDs found in the Microsoft sample should not fall back to stone.
+const {appearance}=await import(new URL('../web/textures.js',import.meta.url).href);
+for(const [oldName,newName] of [['seaLantern','sea_lantern'],['stone_slab2','stone_block_slab2'],['double_stone_slab2','double_stone_block_slab2']]){
+  const a=appearance('minecraft:'+oldName),b=appearance('minecraft:'+newName);
+  ok(JSON.stringify(a.tiles)===JSON.stringify(b.tiles),'historical alias '+newName);
+}
+ok(JSON.stringify(appearance('minecraft:grass').tints)===JSON.stringify(appearance('minecraft:grass_block').tints),'historical grass tint');
+send({type:'clear',gen:10});
+
 // ---------------------------------------------------------------- resultado
 if (fails.length) {
   console.error(`FALLO mesher: ${fails.length}`);

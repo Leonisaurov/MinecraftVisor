@@ -67,6 +67,8 @@ function splitColor(key) {
 
 function legacyCandidates(key) {
   const out = [];
+  if (key === 'sea_lantern') out.push('seaLantern');
+  if (/^(double_)?stone_block_slab[2-4]?$/.test(key)) out.push(key.replace('stone_block_slab','stone_slab'));
   if (key === 'grass_block') out.push('grass');
   if (key === 'short_grass' || key === 'tall_grass') out.push('tallgrass');
   if (key === 'snow_block' || key === 'powder_snow') out.push('snow');
@@ -267,7 +269,7 @@ export function appearance(name, states) {
   };
   if (liquid) {
     tint(group === 'lava' ? TINTS.lava : TINTS.water);
-  } else if (/grass_block|mycelium|podzol/.test(key)) {
+  } else if (/^(grass|grass_block|mycelium|podzol)$/.test(key)) {
     tint(TINTS.grass); // el lado ya se hornea con el verde en el atlas
   } else if (/leaves/.test(key)) {
     tint(TINTS.foliage);
