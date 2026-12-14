@@ -24,7 +24,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .seed_source import SeedSource
-from .world_source import WorldSource
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB = os.path.join(ROOT, "web")
@@ -59,6 +58,7 @@ def open_source(path: str | None = None, seed: str | None = None):
     global SOURCE
     new = None
     if path:
+        from .world_source import WorldSource
         new = WorldSource(path)
     elif seed is not None:
         new = SeedSource(seed_from_text(seed))
