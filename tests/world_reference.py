@@ -5,6 +5,8 @@ from PIL import Image
 from playwright.sync_api import sync_playwright
 from visor.world_source import WorldSource
 from visor.bedrock_reader import _get_index
+from visor.biome_data import biome_wire
+from visor.chunk_binary import encode_chunk
 
 world=Path(sys.argv[1]).resolve();out=Path(sys.argv[2]);out.mkdir(exist_ok=True)
 sha=lambda:hashlib.sha256(world.read_bytes()).hexdigest()
@@ -41,16 +43,23 @@ try:
     assert structures,'reference has no structures'
     _,points=max(structures,key=lambda item:item[0])
     focus=[(min(p[i] for p in points)+max(p[i] for p in points))/2 for i in range(3)]
-    biome_summary={};biome_ids=set();biome_errors=[]
+    biome_summary={};biome_ids=set();biome_errors=[];biome_wire_count=0
     for x,z in coords:
         data=source.biomes(x,z,0)
         fmt=data["format"]
+        chunk=source.chunk(x,z,0)
+        expected=biome_wire(data)
+        if chunk and expected is not None:
+            assert chunk['biomes']==expected
+            packed=encode_chunk(chunk);n=struct.unpack_from('<I',packed,4)[0]
+            assert json.loads(packed[8:8+n])['biomes']==expected
+            biome_wire_count+=1
         biome_summary[fmt]=biome_summary.get(fmt,0)+1
         if data.get("error"):biome_errors.append({"x":x,"z":z,"error":data["error"]})
         for value in data.get("ids",[]):biome_ids.add(value)
         for section in data.get("sections",[]):
             if section:biome_ids.update(section["palette"])
-    report["biomes"]={"formats":biome_summary,"ids":sorted(biome_ids),"errors":biome_errors}
+    report["biomes"]={"formats":biome_summary,"ids":sorted(biome_ids),"errors":biome_errors,"wire_verified":biome_wire_count}
     assert biome_ids and not biome_errors,report["biomes"]
     report.update({'indexed_chunks':len(coords),'decoded_chunks':decoded,'empty_or_missing_chunks':missing,'sections':sections,'layers':layers,'palette_names':counts,'decode_errors':errors,'entities':len(source.entities()),'structure_focus':focus})
     assert decoded+len(missing)==len(coords) and decoded>0 and len(counts)>5 and not errors,report

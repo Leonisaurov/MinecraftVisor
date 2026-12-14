@@ -5,7 +5,12 @@ Climate/color_map expressions are explicitly reported as unresolved.
 """
 import argparse,json,re
 from pathlib import Path
-from tools.build_animations import read_json
+def read_json(path):
+    text=path.read_text(encoding="utf-8-sig")
+    text=re.sub(r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/',
+                lambda m:m.group() if m.group().startswith('"') else '',text)
+    text=re.sub(r',\s*([}\]])',r'\1',text)
+    return json.loads(text)
 
 def normalize(name):return name.removeprefix("minecraft:")
 def fixed(value):

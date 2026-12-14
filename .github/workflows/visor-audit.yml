@@ -254,6 +254,17 @@ jobs:
           done
           PYTHONPATH=. python tests/light_browser.py evidence
           PYTHONPATH=. python tests/animation_browser.py evidence
+      - name: Render saved biome water colors
+        shell: bash
+        run: |
+          PYTHONPATH=. python tests/biome_fixture.py >evidence/biome-server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..100}; do
+            if curl -fsS http://127.0.0.1:8769/api/status >evidence/biome-status.json; then break; fi
+            sleep .2
+          done
+          PYTHONPATH=. python tests/biome_browser.py evidence
       - uses: actions/upload-artifact@v4
         if: always()
         with:
