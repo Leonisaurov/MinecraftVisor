@@ -18,7 +18,11 @@ const state = {
   maxChunks: 220,
   keys: new Set(),
   chunks: new Map(), // key -> {cx,cz,dim,empty?}
-  pending: new Set(),
+  pending: new Map(), // key -> request identity and owner
+  requests: new Map(), // includes displayed chunks for asynchronous remesh
+  nextRequest: 0,
+  streamCancelled: 0,
+  streamRemeshed: 0,
   inflight: 0,
   gen: 0,
   entities: [],
@@ -289,6 +293,8 @@ function resetChunks() {
   state.gen++;
   state.chunks.clear();
   state.pending.clear();
+  state.requests.clear();
+  state.streamCancelled = state.streamRemeshed = 0;
   state.queued.clear();
   state.inflight = 0;
   state.uploadQueue.length = 0;
@@ -304,33 +310,37 @@ function workerCount() {
 }
 
 function onWorkerMessage(msg) {
-  if (msg.key && msg.gen !== undefined && msg.gen !== state.gen) return;
-  // libera la plaza del worker salvo que ya se hubiera liberado con 'queued'
-  const releaseSlot = (key) => {
-    if (key && state.queued.delete(key)) return;
-    state.inflight = Math.max(0, state.inflight - 1);
+  if (msg.gen !== undefined && msg.gen !== state.gen) return;
+  const request = msg.key && state.requests.get(msg.key);
+  // A late result for a cancelled/reissued coordinate must never release
+  // the slot or overwrite the mesh of its replacement.
+  if (msg.key && (!request || msg.requestId !== request.id)) return;
+  const releaseSlot = () => {
+    if (!request || !request.inflight) return;
+    request.inflight = false;
+    state.inflight--;
   };
   if (msg.type === 'mesh') {
-    releaseSlot(msg.key);
+    releaseSlot();
+    state.queued.delete(msg.key);
     if (!state.renderer) return;
-    // La subida a GPU se reparte entre frames (processUploads): subir una
-    // ráfaga de mallas de golpe era la causa principal de los tirones.
     state.uploadQueue.push(msg);
-    state.scanT = 0; // rellena el pipeline cuanto antes
+    state.scanT = 0;
   } else if (msg.type === 'queued') {
-    // el worker espera a un vecino: su plaza queda libre para pedir más
     state.queued.add(msg.key);
-    state.inflight = Math.max(0, state.inflight - 1);
+    releaseSlot();
   } else if (msg.type === 'empty') {
     state.renderer?.setChunk(msg.key, msg.cx, msg.cz, null, null, -64, 320, new Uint8Array(24));
     state.chunks.set(msg.key, { cx: msg.cx, cz: msg.cz, dim: msg.dim, empty: true });
     state.pending.delete(msg.key);
-    releaseSlot(msg.key);
+    state.queued.delete(msg.key);
+    releaseSlot();
   } else if (msg.type === 'error') {
     if (msg.key) {
+      releaseSlot();
       state.pending.delete(msg.key);
-      state.chunks.delete(msg.key);
-      releaseSlot(msg.key);
+      state.queued.delete(msg.key);
+      if (!state.chunks.has(msg.key)) state.requests.delete(msg.key);
     }
     toast('Error del mesher: ' + msg.message);
   }
@@ -366,9 +376,17 @@ async function loadEntities() {
 }
 
 function dropChunk(key) {
+  const request = state.requests.get(key);
+  if (request) {
+    if (request.inflight) state.inflight--;
+    if (state.pending.has(key)) state.streamCancelled++;
+    request.worker.postMessage({type:'remove',key,gen:state.gen,requestId:request.id});
+  }
+  state.requests.delete(key);
+  state.pending.delete(key);
+  state.queued.delete(key);
   state.chunks.delete(key);
   state.renderer?.removeChunk(key);
-  for (const worker of state.workers) worker.postMessage({ type: 'remove', key });
 }
 
 function ensureChunks() {
@@ -380,6 +398,12 @@ function ensureChunks() {
   state.lastCz = cz;
   state.scanT = now;
   const radius = state.radius;
+  // Cancel obsolete network/mesh work before the pending cap blocks nearby terrain.
+  for (const [key, request] of state.pending) {
+    if (Math.max(Math.abs(request.cx-cx),Math.abs(request.cz-cz)) > radius + 2) dropChunk(key);
+  }
+  // Drop obsolete GPU uploads immediately rather than retaining their buffers.
+  state.uploadQueue = state.uploadQueue.filter(msg => state.requests.get(msg.key)?.id === msg.requestId);
   // primero se desalojan los lejanos: si no, el tope de chunks bloquea
   // las peticiones nuevas durante un escaneo entero al ir rápido
   for (const [key, entry] of state.chunks) {
@@ -472,7 +496,10 @@ function processUploads() {
     : null);
   while (queue.length) {
     const msg = queue.shift();
-    if (msg.gen !== state.gen || !state.pending.has(msg.key)) continue;
+    const request = state.requests.get(msg.key);
+    if (msg.gen !== state.gen || !request || request.id !== msg.requestId) continue;
+    if (!state.pending.has(msg.key) && !state.chunks.has(msg.key)) continue;
+    if (msg.remesh) state.streamRemeshed++;
     state.renderer.setChunk(msg.key, msg.cx, msg.cz,
       meshData(msg.solid, msg.secO), meshData(msg.liquid, msg.secL),
       msg.minY, msg.maxY, msg.sec, msg.secC, msg.links);
@@ -494,10 +521,13 @@ function waitMaskOf(cx, cz) {
 }
 
 function fetchChunk(cx, cz, key, gen) {
-  state.pending.add(key);
+  const worker = nextWorker(cx, cz);
+  const request = {id: ++state.nextRequest, cx, cz, worker, inflight:true};
+  state.pending.set(key, request);
+  state.requests.set(key, request);
   state.inflight++;
-  nextWorker(cx, cz).postMessage({
-    type: 'load', cx, cz, dim: state.dim, key, gen, waitMask: waitMaskOf(cx, cz),
+  worker.postMessage({
+    type: 'load', cx, cz, dim: state.dim, key, gen, requestId: request.id, waitMask: waitMaskOf(cx, cz),
   });
 }
 
@@ -1221,6 +1251,7 @@ window.__visor = {
       total: state.lastInfo ? state.lastInfo.total : null,
       chunks: state.chunks.size,
       pending: state.pending.size,
+      stream: {cancelled:state.streamCancelled,remeshed:state.streamRemeshed,inflight:state.inflight,uploads:state.uploadQueue.length},
       meshes: state.renderer ? state.renderer.chunks.size : 0,
       mesh: state.renderer ? state.renderer.meshStats() : null,
       render: state.lastInfo,

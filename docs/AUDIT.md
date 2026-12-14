@@ -25,3 +25,6 @@ Pendientes: dependencia mcbe_edit (MinecraftBedrockEditor no accesible al moment
 
 ## Capas de subchunk: soporte inicial
 La API conserva todos los storages y mantiene los campos primarios compatibles. El cliente puede dibujar una capa secundaria que ocupa una celda de aire y el complemento de losas superior/inferior aisladas. Las otras superposiciones se cuentan y se notifican en HUD/API de diagnóstico. El test de Python usa datos sintéticos de un parser y el test Node ejecuta el mesher real; la CI incluye un fixture HTTP sintético, no una lectura LevelDB. Quedan geometría de líquidos por altura/corriente, culling exacto entre bloques sumergidos, todas las formas y la verificación con mundos originales.
+
+## Streaming y reparación de bordes (siguiente etapa)
+Identidad por petición, cancelación de fetch/espera obsoletos al salir del radio, descarte de mensajes tardíos, columnas vacías reconocidas y remallado diferido de vecinos ya emitidos, incluidas diagonales para AO. Se retienen datos de chunks activos en el worker. Regresiones Node de cancelación, reemplazo, espera y reparación; CI de teletransportes rápidos. El remallado sigue limitado a vecinos en el mismo worker: aún no hay intercambio de halos entre workers. No se declara mejora de FPS ni cobertura LevelDB.

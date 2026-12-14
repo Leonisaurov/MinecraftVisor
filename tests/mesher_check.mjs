@@ -27,8 +27,9 @@ globalThis.postMessage = (msg) => {
   if (waiters.length) waiters.shift()(msg);
   else inbox.push(msg);
 };
-const nextMsg = () => (inbox.length ? Promise.resolve(inbox.shift())
+const rawMsg = () => (inbox.length ? Promise.resolve(inbox.shift())
   : new Promise((resolve) => waiters.push(resolve)));
+const nextMsg = async () => { let m; do {m=await rawMsg();} while(m.remesh); return m; };
 
 let chunkPayload = null;
 globalThis.fetch = async (url) => {
@@ -596,6 +597,44 @@ for(let i=0;i<lv.length;i+=3) {
   if(x>=1 && x<=2 && z>=1 && z<=2) ok(y>=.5 && y<=1,'bottom slab liquid escaped upper half');
   if(x>=5 && x<=6 && z>=5 && z<=6) ok(y>=0 && y<=.5,'top slab liquid escaped lower half');
 }
+
+// Streaming regression: load one side, then its neighbor, and ensure
+// the already displayed mesh is repaired instead of retaining an interior face.
+send({type:'clear',gen:2});
+chunkPayload={sections:[section(0,[B('air'),B('stone')],[[15,0,0,1]])]};
+send({type:'load',cx:50,cz:0,dim:0,key:'0:50,0',gen:2,requestId:101});
+const first=await nextMsg();
+ok(first.solid.quads===6 && first.requestId===101,'initial border mesh');
+chunkPayload={sections:[section(0,[B('air'),B('stone')],[[0,0,0,1]])]};
+send({type:'load',cx:51,cz:0,dim:0,key:'0:51,0',gen:2,requestId:102});
+const second=await nextMsg();
+ok(second.solid.quads===5,'new neighbor mesh culls shared face');
+const repaired=await rawMsg();
+ok(repaired.remesh && repaired.key==='0:50,0' && repaired.requestId===101 && repaired.solid.quads===5,'late neighbor repairs old border');
+// Known empty columns satisfy the wait mask without a timeout.
+chunkPayload={sections:[]};
+send({type:'load',cx:61,cz:0,dim:0,key:'0:61,0',gen:2,requestId:103});
+ok((await nextMsg()).type==='empty','known empty chunk');
+chunkPayload={sections:[section(0,[B('air'),B('stone')],[[15,0,0,1]])]};
+send({type:'load',cx:60,cz:0,dim:0,key:'0:60,0',gen:2,requestId:104,waitMask:1});
+ok((await nextMsg()).type==='mesh','empty neighbor does not wait');
+// Cancellation even if the old fetch resolves after the new request.
+const normalFetch=globalThis.fetch;
+let releaseOld, oldSignal;
+globalThis.fetch=(url,opts)=>String(url).startsWith('/api/chunk') ?
+  new Promise(resolve=>{releaseOld=resolve;oldSignal=opts.signal;}) : normalFetch(url,opts);
+send({type:'load',cx:70,cz:0,dim:0,key:'0:70,0',gen:2,requestId:105});
+await new Promise(r=>setTimeout(r,0));
+send({type:'remove',key:'0:70,0',gen:2,requestId:105});
+ok(oldSignal.aborted,'obsolete request aborts fetch');
+globalThis.fetch=normalFetch;
+send({type:'load',cx:70,cz:0,dim:0,key:'0:70,0',gen:2,requestId:106});
+releaseOld({ok:true,json:async()=>({sections:[]})});
+const replacement=await nextMsg();
+ok(replacement.type==='mesh' && replacement.requestId===106,'replacement request owns mesh');
+await new Promise(r=>setTimeout(r,40));
+ok(!inbox.some(m=>m.requestId===105),'obsolete response never published');
+send({type:'clear',gen:3});
 
 // ---------------------------------------------------------------- resultado
 if (fails.length) {

@@ -17,6 +17,43 @@ const MAX_CHUNKS = 72; // caché LRU: al volver a una zona no se re-descarga ni 
 // ella las caras del borde se emiten por duplicado y nunca se vuelven a cullar.
 const WAIT_MS = 300;
 const waiting = new Map(); // key -> {ch, gen, waitMask, timer}
+const active = new Map(); // requested coordinates, including visible meshes
+const empty = new Set(); // known empty columns satisfy waiting neighbors
+const dirty = new Set();
+let dirtyTimer = null;
+function current(key, request) { return active.get(key) === request && request.gen === gen; }
+function scheduleNeighbors(cx, cz, dim) {
+  // Includes diagonals because ambient occlusion samples corner neighbors.
+  for(let dx=-1;dx<=1;dx++) for(let dz=-1;dz<=1;dz++) {
+    if (!dx && !dz) continue;
+    const key=chunkKey(dim,cx+dx,cz+dz), req=active.get(key);
+    if(req?.meshed && chunks.has(key)) dirty.add(key);
+  }
+  if(dirty.size && dirtyTimer===null) dirtyTimer=setTimeout(flushDirty,25);
+}
+function flushDirty() {
+  dirtyTimer=null;
+  // One remesh per task lets streaming/network events interleave.
+  const key=dirty.values().next().value;
+  if(key===undefined) return;
+  dirty.delete(key);
+  const req=active.get(key), ch=chunks.get(key);
+  if(req?.meshed && ch && current(key,req)) meshChunk(ch,req.gen,req.id,true);
+  if(dirty.size) dirtyTimer=setTimeout(flushDirty,0);
+}
+function trimChunks() {
+  // Never evict data underneath an active mesh; it would invalidate border AO
+  // and make its neighbors' geometry depend on LRU ordering.
+  for(const key of chunks.keys()) {
+    if(chunks.size<=MAX_CHUNKS) break;
+    if(!active.has(key)) chunks.delete(key);
+  }
+  while(empty.size>MAX_CHUNKS*2) {
+    const key=[...empty].find(k=>!active.has(k));
+    if(key===undefined) break;
+    empty.delete(key);
+  }
+}
 
 const assetsReady = loadTextureAssets().catch((err) => {
   self.postMessage({ type: 'error', message: 'texturas: ' + err.message });
@@ -2046,36 +2083,42 @@ function emitShape(ctx, mesh, x, y, z, idx, group, shape) {
 // máscara de vecinos laterales presentes: 1 +x, 2 -x, 4 +z, 8 -z
 function sideMask(ch) {
   let mask = 0;
-  if (chunks.has(chunkKey(ch.dim, ch.cx + 1, ch.cz))) mask |= 1;
-  if (chunks.has(chunkKey(ch.dim, ch.cx - 1, ch.cz))) mask |= 2;
-  if (chunks.has(chunkKey(ch.dim, ch.cx, ch.cz + 1))) mask |= 4;
-  if (chunks.has(chunkKey(ch.dim, ch.cx, ch.cz - 1))) mask |= 8;
+  if ((chunks.has(chunkKey(ch.dim, ch.cx + 1, ch.cz)) || empty.has(chunkKey(ch.dim, ch.cx + 1, ch.cz)))) mask |= 1;
+  if ((chunks.has(chunkKey(ch.dim, ch.cx - 1, ch.cz)) || empty.has(chunkKey(ch.dim, ch.cx - 1, ch.cz)))) mask |= 2;
+  if ((chunks.has(chunkKey(ch.dim, ch.cx, ch.cz + 1)) || empty.has(chunkKey(ch.dim, ch.cx, ch.cz + 1)))) mask |= 4;
+  if ((chunks.has(chunkKey(ch.dim, ch.cx, ch.cz - 1)) || empty.has(chunkKey(ch.dim, ch.cx, ch.cz - 1)))) mask |= 8;
   return mask;
 }
 
-function meshOrWait(ch, gen, waitMask) {
+function emitRequested(ch, request) {
+  const key=chunkKey(ch.dim,ch.cx,ch.cz);
+  if(!current(key,request)) return;
+  request.meshed=true;
+  meshChunk(ch,request.gen,request.id);
+}
+
+function meshOrWait(ch, request, waitMask) {
   const key = chunkKey(ch.dim, ch.cx, ch.cz);
   const prev = waiting.get(key);
   if (prev) { clearTimeout(prev.timer); waiting.delete(key); }
   const missing = (waitMask || 0) & ~sideMask(ch);
-  if (!missing) { meshChunk(ch, gen); return; }
-  if (!prev) self.postMessage({ type: 'queued', key, gen });
+  if (!missing) { emitRequested(ch, request); return; }
+  self.postMessage({ type: 'queued', key, gen:request.gen, requestId:request.id });
   const timer = setTimeout(() => {
     const w = waiting.get(key);
-    if (!w || w.ch !== ch) return;
+    if (!w || w.request !== request) return;
     waiting.delete(key);
-    meshChunk(ch, gen);
+    emitRequested(ch,request);
   }, WAIT_MS);
-  waiting.set(key, { ch, gen, waitMask: waitMask || 0, timer });
+  waiting.set(key, { ch, request, waitMask: waitMask || 0, timer });
 }
 
-// Un chunk nuevo puede completar la espera de sus vecinos ya decodificados.
 function wakeWaiters() {
   for (const [key, w] of waiting) {
     if ((w.waitMask & ~sideMask(w.ch)) !== 0) continue;
     clearTimeout(w.timer);
     waiting.delete(key);
-    meshChunk(w.ch, w.gen);
+    emitRequested(w.ch,w.request);
   }
 }
 
@@ -2112,7 +2155,7 @@ function emitCross(ctx, mesh, x, y, z, idx, shape) {
   }
 }
 
-function meshChunk(ch, genId) {
+function meshChunk(ch, genId, requestId, remesh=false) {
   // buffers reutilizados entre chunks: mallar ya no reserva ~1 MB por chunk,
   // solo la copia exacta que se transfiere al hilo principal
   const solid = POOL_SOLID; solid.nv = 0;
@@ -2198,7 +2241,7 @@ function meshChunk(ch, genId) {
   const l = liquid.finish();
   self.postMessage({
     type: 'mesh', key: chunkKey(ch.dim, ch.cx, ch.cz), cx: ch.cx, cz: ch.cz, dim: ch.dim,
-    gen: genId, unsupportedLayers,
+    gen: genId, requestId, remesh, unsupportedLayers,
     minY: maxSec < 0 ? Y_MIN : (minSec - 4) * 16,
     maxY: maxSec < 0 ? Y_MAX + 1 : (maxSec - 4) * 16 + 16,
     sec: sec.buffer,
@@ -2214,60 +2257,77 @@ function meshChunk(ch, genId) {
 
 let gen = 0;
 
-async function handleLoad(msg) {
+async function handleLoad(msg,request) {
   await assetsReady;
   const key = msg.key || chunkKey(msg.dim | 0, msg.cx, msg.cz);
+  if(!current(key,request)) return;
   const cached = chunks.get(key);
   if (cached) {
     chunks.delete(key);
-    chunks.set(key, cached); // refresca la entrada LRU
+    chunks.set(key, cached);
     wakeWaiters();
-    meshOrWait(cached, msg.gen, msg.waitMask);
+    meshOrWait(cached, request, msg.waitMask);
     return;
   }
   let data;
-  try {
-    const res = await fetch(`/api/chunk?x=${msg.cx}&z=${msg.cz}&dim=${msg.dim}`);
+  if(!empty.has(key)) {
+    const res = await fetch(`/api/chunk?x=${msg.cx}&z=${msg.cz}&dim=${msg.dim}`,{signal:request.controller.signal});
     if (!res.ok) throw new Error('HTTP ' + res.status);
     data = await res.json();
-  } catch (err) {
-    self.postMessage({
-      type: 'error', key, gen: msg.gen,
-      message: `chunk ${msg.cx},${msg.cz}: ${err.message}`,
-    });
-    return;
   }
-  if (msg.gen !== gen) return; // llegó tarde tras un cambio de mundo/dimensión
-  if (!data.sections || !data.sections.length) {
-    self.postMessage({
-      type: 'empty', key, cx: msg.cx, cz: msg.cz, dim: msg.dim | 0, gen: msg.gen,
-    });
+  if(!current(key,request)) return;
+  if (!data?.sections?.length) {
+    empty.add(key);
+    trimChunks();
+    wakeWaiters();
+    self.postMessage({type:'empty',key,cx:msg.cx,cz:msg.cz,dim:msg.dim|0,gen:msg.gen,requestId:request.id});
     return;
   }
   const ch = decodeChunk({ ...data, cx: msg.cx, cz: msg.cz, dim: msg.dim | 0 });
-  chunks.set(key, ch);
-  while (chunks.size > MAX_CHUNKS) chunks.delete(chunks.keys().next().value);
+  chunks.set(key,ch);
+  trimChunks();
+  // Mark already emitted neighbors BEFORE waking waiters, so newly built
+  // meshes are not needlessly remeshed with the same neighbor data.
+  scheduleNeighbors(ch.cx,ch.cz,ch.dim);
   wakeWaiters();
-  meshOrWait(ch, msg.gen, msg.waitMask);
+  meshOrWait(ch,request,msg.waitMask);
+}
+
+function removeRequest(key,request) {
+  request?.controller.abort();
+  const w=waiting.get(key);
+  if(w) clearTimeout(w.timer);
+  waiting.delete(key);
+  dirty.delete(key);
+  active.delete(key);
+}
+
+function clearRequests(nextGen) {
+  for(const [key,req] of active) removeRequest(key,req);
+  if(dirtyTimer!==null) clearTimeout(dirtyTimer);
+  dirtyTimer=null; dirty.clear(); chunks.clear(); empty.clear();
+  gen=nextGen;
 }
 
 self.onmessage = (event) => {
-  const msg = event.data;
-  if (msg.type === 'load') {
-    if (msg.gen > gen) gen = msg.gen; // primera carga tras arrancar
-    handleLoad(msg).catch((err) => {
-      self.postMessage({
-        type: 'error', key: msg.key, gen: msg.gen,
-        message: String(err && err.stack || err),
-      });
+  const msg=event.data;
+  if(msg.type==='load') {
+    if(msg.gen<gen) return;
+    if(msg.gen>gen) clearRequests(msg.gen);
+    const key=msg.key || chunkKey(msg.dim|0,msg.cx,msg.cz);
+    if(active.has(key)) removeRequest(key,active.get(key));
+    const request={id:msg.requestId,gen:msg.gen,controller:new AbortController(),meshed:false};
+    active.set(key,request);
+    handleLoad(msg,request).catch(err=>{
+      if(!current(key,request)) return;
+      self.postMessage({type:'error',key,gen:msg.gen,requestId:request.id,message:String(err?.stack||err)});
+      removeRequest(key,request);
     });
-  } else if (msg.type === 'remove') {
-    // se conserva en la caché LRU: si vuelve a la vista se reutiliza
-  } else if (msg.type === 'clear') {
-    for (const w of waiting.values()) clearTimeout(w.timer);
-    waiting.clear();
-    chunks.clear();
-    gen = msg.gen | 0;
-  }
+  } else if(msg.type==='remove') {
+    const request=active.get(msg.key);
+    if(request && request.gen===msg.gen && request.id===msg.requestId) {
+      removeRequest(msg.key,request);
+      trimChunks();
+    }
+  } else if(msg.type==='clear' && msg.gen>=gen) clearRequests(msg.gen|0);
 };
-
