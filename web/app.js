@@ -33,6 +33,7 @@ const state = {
   inflight: 0,
   gen: 0,
   entities: [],
+  biomeProbe:null, biomeKey:'', biomeNext:0,
   showEntities: true,
   fog: true,
   animateTextures: false,
@@ -306,6 +307,8 @@ function switchDimension(dim) {
 }
 
 function resetChunks() {
+  state.biomeProbe?.abort();state.biomeProbe=null;state.biomeKey='';state.biomeNext=0;
+  $('biome-info').textContent='';
   state.gen++;
   state.chunks.clear();
   state.pending.clear();
@@ -710,6 +713,31 @@ function compass(yaw) {
   return names[Math.round(deg / 45) % 8] + ' ' + deg.toFixed(0) + '°';
 }
 
+function updateBiome(){
+  const label=$('biome-info');
+  if(!state.status?.biomes){label.textContent='';return;}
+  const now=performance.now(),c=state.cam,x=Math.floor(c.x),y=Math.floor(c.y),z=Math.floor(c.z),dim=state.dim;
+  const key=[state.gen,dim,x,y,z].join(',');
+  if(key===state.biomeKey||now<state.biomeNext)return;
+  state.biomeNext=now+500;state.biomeKey=key;
+  state.biomeProbe?.abort();
+  const ctl=new AbortController();state.biomeProbe=ctl;
+  label.textContent='Bioma guardado: consultando…';
+  fetch('/api/biome?'+new URLSearchParams({x,y,z,dim}),{signal:ctl.signal})
+    .then(r=>{if(!r.ok)throw Error('HTTP '+r.status);return r.json();})
+    .then(b=>{
+      if(state.biomeProbe!==ctl||state.biomeKey!==key)return;
+      if([Math.floor(state.cam.x),Math.floor(state.cam.y),Math.floor(state.cam.z),state.dim].join(',')!==[x,y,z,dim].join(',')){
+        state.biomeKey='';return;
+      }
+      label.textContent=b.status==='ok'?'Bioma guardado: ID '+b.id+' ('+b.format+')':
+        'Bioma guardado: '+(b.status==='error'?'error de lectura':'sin datos');
+      label.title=b.error||'Identificador de bioma almacenado, sin reinterpretar';
+    }).catch(e=>{
+      if(state.biomeProbe===ctl&&!ctl.signal.aborted){label.textContent='Bioma guardado: error de consulta';state.biomeKey='';}
+    });
+}
+
 function updateHud(info, dt) {
   // los fps miden el ritmo real del bucle: reutilizar el frame no cuenta como
   // parón (el rAF sigue a 60 Hz aunque no se repinte)
@@ -770,6 +798,7 @@ function updateHud(info, dt) {
   state.hudAcc += dt;
   if (state.hudAcc < 0.15) return; // no reescribir el DOM en cada frame
   state.hudAcc = 0;
+  updateBiome();
   $('coords').textContent =
     `XYZ ${c.x.toFixed(1)} / ${c.y.toFixed(1)} / ${c.z.toFixed(1)} · ` +
     `${dimensionName(state.dim)} · ${compass(c.yaw)}`;

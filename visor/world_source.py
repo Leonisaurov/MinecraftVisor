@@ -16,6 +16,8 @@ import sys
 import tempfile
 import zipfile
 import stat
+import threading
+from collections import OrderedDict
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -77,6 +79,8 @@ class WorldSource:
         self._temp_dir: Optional[str] = None
         self._closed = False
         self.db = None
+        self._biome_lock = threading.RLock()
+        self._biome_cache = OrderedDict()
         try:
             self.path = self._resolve_dir(path)
             self.db = open_readonly(os.path.join(self.path, "db"),
@@ -247,6 +251,7 @@ class WorldSource:
         return {
             "mode": "world",
             "lod": bool(self.chunks[0]),
+            "biomes": True,
             "reader": READER,
             "world": self.name,
             "path": self.path,
@@ -281,6 +286,23 @@ class WorldSource:
         if decode_errors:
             result["decode_errors"] = decode_errors
         return result
+
+    def biomes(self, cx: int, cz: int, dim: int = 0):
+        from .biome_data import read_biomes
+        key = (cx,cz,dim)
+        with self._biome_lock:
+            if self._closed:
+                raise RuntimeError("world snapshot closed")
+            if key not in self._biome_cache:
+                self._biome_cache[key] = read_biomes(self.db,cx,cz,dim)
+                while len(self._biome_cache)>64:
+                    self._biome_cache.popitem(last=False)
+            self._biome_cache.move_to_end(key)
+            return self._biome_cache[key]
+
+    def biome_at(self,x,y,z,dim=0):
+        from .biome_data import sample_biome
+        return sample_biome(self.biomes(x//16,z//16,dim),x%16,y,z%16)
 
     def lod_tile(self, tx: int, tz: int):
         from .world_lod import build_world_tile
@@ -323,11 +345,13 @@ class WorldSource:
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
-        try:
-            self.db.close()
-        except Exception:  # noqa: BLE001
-            pass
+        with self._biome_lock:
+            self._closed = True
+            self._biome_cache.clear()
+            try:
+                self.db.close()
+            except Exception:  # noqa: BLE001
+                pass
         if self._temp_dir:
             shutil.rmtree(self._temp_dir, ignore_errors=True)
             self._temp_dir = None

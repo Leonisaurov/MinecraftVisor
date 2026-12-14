@@ -104,6 +104,12 @@ class TestChunkCache(unittest.TestCase):
         finally:
             del source.lod_tile
 
+    def test_seed_biome_not_fabricated(self):
+        from urllib.error import HTTPError
+        with self.assertRaises(HTTPError) as err:
+            self._get("/api/biome?x=0&y=70&z=0")
+        self.assertEqual(err.exception.code,409)
+
     def test_entities_cached_per_dimension(self) -> None:
         source = server.get_source()
         calls = {"n": 0}

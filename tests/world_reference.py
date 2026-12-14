@@ -41,6 +41,17 @@ try:
     assert structures,'reference has no structures'
     _,points=max(structures,key=lambda item:item[0])
     focus=[(min(p[i] for p in points)+max(p[i] for p in points))/2 for i in range(3)]
+    biome_summary={};biome_ids=set();biome_errors=[]
+    for x,z in coords:
+        data=source.biomes(x,z,0)
+        fmt=data["format"]
+        biome_summary[fmt]=biome_summary.get(fmt,0)+1
+        if data.get("error"):biome_errors.append({"x":x,"z":z,"error":data["error"]})
+        for value in data.get("ids",[]):biome_ids.add(value)
+        for section in data.get("sections",[]):
+            if section:biome_ids.update(section["palette"])
+    report["biomes"]={"formats":biome_summary,"ids":sorted(biome_ids),"errors":biome_errors}
+    assert biome_ids and not biome_errors,report["biomes"]
     report.update({'indexed_chunks':len(coords),'decoded_chunks':decoded,'empty_or_missing_chunks':missing,'sections':sections,'layers':layers,'palette_names':counts,'decode_errors':errors,'entities':len(source.entities()),'structure_focus':focus})
     assert decoded+len(missing)==len(coords) and decoded>0 and len(counts)>5 and not errors,report
 finally:
@@ -82,7 +93,13 @@ try:
             assert stats['mesh']['vertices']>0 and colors>20 and stats['decodeErrors']==0 and not errors,report
         # Move outside the near ring, point towards the saved structure, and
         # verify the distant geometry comes from the original saved columns.
-        x,y,z=focus;dx,dz=160,0
+        x,y,z=focus
+        biome_url=f"http://127.0.0.1:8768/api/biome?x={math.floor(x)}&y={math.floor(y)}&z={math.floor(z)}&dim=0"
+        with urllib.request.urlopen(biome_url,timeout=5) as response:report["biome_sample"]=json.load(response)
+        assert report["biome_sample"]["status"]=="ok",report["biome_sample"]
+        page.evaluate("(p)=>__visor.setPose(...p)",[x,y,z,0,0])
+        page.wait_for_function("document.getElementById('biome-info').textContent.includes('ID '+"+str(report["biome_sample"]["id"])+")",timeout=10000)
+        dx,dz=160,0
         page.evaluate("(p)=>__visor.setPose(...p)",[x+dx,y+72,z+dz,math.atan2(-dx,dz),math.atan2(-72,160)])
         page.wait_for_function("__visor.stats().pending===0 && __visor.stats().stream.uploads===0",timeout=120000)
         page.wait_for_timeout(1000)

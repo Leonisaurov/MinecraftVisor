@@ -194,6 +194,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._json(source.status())
                 return
+            if path == "/api/biome":
+                self._biome(query)
+                return
             if path == "/api/lod":
                 self._lod(query)
                 return
@@ -303,6 +306,20 @@ class Handler(BaseHTTPRequestHandler):
             self._error(500, str(exc))
 
     # ------------------------------------------------------------- chunk
+    def _biome(self, query: dict) -> None:
+        source = get_source()
+        if not callable(getattr(source,"biome_at",None)):
+            self._error(409,"biomas guardados no disponibles")
+            return
+        try:
+            x,y,z,dim = (int(query.get(k,["0"])[0]) for k in ("x","y","z","dim"))
+            if dim not in (0,1,2) or abs(x//16)>CHUNK_COORD_LIMIT or abs(z//16)>CHUNK_COORD_LIMIT or abs(y)>4096:
+                raise ValueError("coordenadas fuera de límite")
+        except ValueError:
+            self._error(400,"coordenadas de bioma inválidas")
+            return
+        self._json({"x":x,"y":y,"z":z,"dim":dim,**source.biome_at(x,y,z,dim)})
+
     def _lod(self, query: dict) -> None:
         source = get_source()
         if not callable(getattr(source, "lod_tile", None)):
