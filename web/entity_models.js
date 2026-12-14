@@ -108,14 +108,20 @@ export function packActorInstance(out,index,e,originX,originZ,scale){
 
 // Rigid skeletal deformation in model space. Build affine transforms once per
 // bone, then update only positions; UV and shade remain unchanged.
-export function poseEntityMesh(mesh,rotations,out){
+export function poseEntityMesh(mesh,channels,out){
   const rig=mesh.rig;
   if(!rig||out.length!==mesh.vertices.length)throw Error('invalid entity rig');
   const transforms=rig.bones.map(b=>{
     function point(p){
       for(const i of b.chain){
-        const parent=rig.bones[i],delta=rotations[parent.name]??zero;
+        const parent=rig.bones[i],row=Object.hasOwn(channels,parent.name)?channels[parent.name]:null;
+        const delta=Array.isArray(row)?row:row?.rotation??zero;
+        const scale=row?.scale??[1,1,1],offset=row?.position??zero;
+        // Local scale about the bone pivot, then rotation, then translation;
+        // the parent transformation moves the complete child subtree.
+        p=p.map((v,j)=>parent.pivot[j]+(v-parent.pivot[j])*scale[j]);
         p=rotateAround(p,parent.pivot,parent.rotation.map((v,j)=>v+delta[j]));
+        p=p.map((v,j)=>v+offset[j]);
       }
       return p.map(v=>v/16);
     }
@@ -125,7 +131,11 @@ export function poseEntityMesh(mesh,rotations,out){
   for(let i=0;i<rig.indices.length;i++){
     const [o,x,y,z]=transforms[rig.indices[i]],j=i*3,k=i*6;
     const a=rig.positions[j],b=rig.positions[j+1],c=rig.positions[j+2];
-    for(let t=0;t<3;t++)out[k+t]=o[t]+a*x[t]+b*y[t]+c*z[t];
+    for(let t=0;t<3;t++){
+      const v=o[t]+a*x[t]+b*y[t]+c*z[t];
+      if(!Number.isFinite(v)||Math.abs(v)>1e5)throw Error('posed vertex outside supported range');
+      out[k+t]=v;
+    }
   }
   return out;
 }

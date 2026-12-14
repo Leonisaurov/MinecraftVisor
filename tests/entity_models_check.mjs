@@ -38,5 +38,16 @@ assert.equal(out[3],rig.vertices[3]);
 const clip=compileRotationClip({loop:true,animation_length:2,bones:{child:{rotation:{'0':[0,0,0],'2':[0,90,0]}}}},['child']);
 near(clip.sample(1).child[1],45);near(clip.sample(3).child[1],45);
 assert.throws(()=>compileRotationClip({bones:{child:{rotation:['globalThis.alert(1)',0,0]}}},['child']));
-assert.throws(()=>compileRotationClip({bones:{child:{position:[0,0,0]}}},['child']));
+assert.throws(()=>compileRotationClip({bones:{child:{visibility:1}}},['child']));
 console.log('OK entity skeletal preview: original expression subset, hierarchy and linear keyframes');
+
+// Transform order and parent inheritance: child point [0,8,0] first
+// scales around the origin, then translates, then inherits parent's rotation.
+const trs=compileRotationClip({animation_length:2,bones:{child:{position:{'0':[0,0,0],'2':[8,0,0]},scale:{'0':1,'2':2}}}},['child']);
+const sample=trs.sample(1);near(sample.child.position[0],4);near(sample.child.scale[0],1.5);
+poseEntityMesh(rig,sample,out);near(out[0],-.75);near(out[1],.25);
+for(let i=0;i<out.length;i++)if(i%6>=3)assert.equal(out[i],rig.vertices[i]);
+assert.throws(()=>compileRotationClip({bones:{child:{scale:-1}}},['child']));
+assert.throws(()=>compileRotationClip({bones:{child:{scale:99}}},['child']));
+assert.throws(()=>compileRotationClip({bones:{child:{scale:['query.foo',1,1]}}},['child']));
+console.log('OK TRS: scalar scale, numeric keyframes, parent rotation, UV preservation and bounded values');

@@ -327,6 +327,10 @@ jobs:
             resource_pack/models/entity/chicken.geo.json
             resource_pack/textures/entity/chicken/chicken.png
             resource_pack/animations/chicken.animation.json
+            resource_pack/entity/bat.entity.json
+            resource_pack/models/entity/bat_v2.geo.json
+            resource_pack/textures/entity/bat_v2.png
+            resource_pack/animations/bat.animation.json
           persist-credentials: false
       - name: Import and render original chicken model
         shell: bash
@@ -342,6 +346,20 @@ jobs:
             sleep .2
           done
           PYTHONPATH=. python tests/entity_browser.py entity-evidence
+          # Test the original constant scale clip separately, with the same model.
+          python tools/build_entity_models.py --pack entity-reference/resource_pack --entity minecraft:chicken --client minecraft:chicken=entity/chicken.entity.json --geometry geometry.chicken.v1.12=models/entity/chicken.geo.json --two-sided 'minecraft:chicken=leg*' --animation 'minecraft:chicken=animations/chicken.animation.json#animation.chicken.baby_transform' >entity-evidence/scale-import.json
+          node tests/entity_trs_check.mjs scale >>entity-evidence/geometry.log
+          # New model and original combined rotation/position keyframes.
+          python tools/build_entity_models.py --pack entity-reference/resource_pack --entity minecraft:bat --client minecraft:bat=entity/bat.entity.json --geometry geometry.bat_v2=models/entity/bat_v2.geo.json --two-sided 'minecraft:bat=*' --animation 'minecraft:bat=animations/bat.animation.json#animation.bat.flying' >entity-evidence/bat-import.json
+          node tests/entity_trs_check.mjs bat >>entity-evidence/geometry.log
+          PYTHONPATH=. python tests/bat_fixture.py >entity-evidence/bat-server.log 2>&1 &
+          batpid=$!
+          trap 'kill "$pid" "$batpid" 2>/dev/null || true' EXIT
+          for i in {1..100}; do
+            if curl -fsS http://127.0.0.1:8771/api/status >entity-evidence/bat-status.json; then break; fi
+            sleep .2
+          done
+          PYTHONPATH=. python tests/bat_browser.py entity-evidence
       - uses: actions/upload-artifact@v4
         if: always()
         with:

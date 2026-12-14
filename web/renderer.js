@@ -669,9 +669,14 @@ export class Renderer {
     let updates=0;
     for(const m of this.entityModels.values()){
       if(!m.clip||m.phase===phase)continue;
-      const vertices=phase===null?m.mesh.vertices:poseEntityMesh(m.mesh,m.clip.sample(phase),m.pose);
+      let vertices=m.mesh.vertices;
+      try{if(phase!==null)vertices=poseEntityMesh(m.mesh,m.clip.sample(phase),m.pose);}
+      catch(e){console.warn('Preview disabled for unsupported pose:',String(e));m.clip=null;}
+      // Bounds follow the actual pose, including inherited translation/scale.
+      let radius=0;for(let i=0;i<vertices.length;i+=6)radius=Math.max(radius,Math.hypot(vertices[i],vertices[i+1],vertices[i+2]));
+      m.radius=radius;
       this.gl.bindBuffer(this.gl.ARRAY_BUFFER,m.vbo);this.gl.bufferSubData(this.gl.ARRAY_BUFFER,0,vertices);
-      m.phase=phase;updates++;
+      m.phase=m.clip?phase:null;updates++;
     }
     if(updates)this.entityVersion++;
     return updates;
