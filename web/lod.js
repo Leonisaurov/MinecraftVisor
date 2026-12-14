@@ -58,14 +58,26 @@ export function lodRuns(tx,tz,cx,cz,near,far,hasFull=()=>false){
 // Saved-world surface data has independent greedy rectangles per chunk.
 // No geometry is emitted for missing or unreadable columns.
 export function buildWorldLodMesh(tile,colors){
+  const sides=tile.sides??Array.from({length:16},()=>[]);
   if(tile.kind!=='world-surface'||tile.size!==64||!Array.isArray(tile.patches)||tile.patches.length!==16||
-      !Array.isArray(tile.palette)||tile.palette.length>4096||
-      tile.patches.some(p=>!Array.isArray(p)||p.length>256))throw Error('invalid saved-world LOD tile');
+      !Array.isArray(tile.palette)||tile.palette.length>16384||
+      tile.patches.some(p=>!Array.isArray(p)||p.length>256)||
+      !Array.isArray(sides)||sides.length!==16||sides.some(p=>!Array.isArray(p)||p.length>768))
+    throw Error('invalid saved-world LOD tile');
   let n=0,minY=320,maxY=-64;
-  const total=tile.patches.reduce((sum,p)=>sum+p.length,0),buffer=new ArrayBuffer(total*64),view=new DataView(buffer),ranges=[];
+  const total=tile.patches.reduce((sum,p)=>sum+p.length,0)+sides.reduce((sum,p)=>sum+p.length,0);
+  const buffer=new ArrayBuffer(total*64),view=new DataView(buffer),ranges=[],topRanges=[];
   let chunkMask=0;
   for(let k=0;k<16;k++){
     const cx=k>>2,cz=k&3,first=n/64,seen=new Uint8Array(256);
+    function quad(points,color,shade=1){
+      for(const [x,y,z] of points){
+        minY=Math.min(minY,y);maxY=Math.max(maxY,y);
+        view.setFloat32(n,cx*16+x,true);view.setFloat32(n+4,y,true);view.setFloat32(n+8,cz*16+z,true);
+        for(let j=0;j<3;j++)view.setUint8(n+12+j,Math.round(Math.max(0,Math.min(255,color[j]*shade))));
+        view.setUint8(n+15,255);n+=16;
+      }
+    }
     for(const p of tile.patches[k]){
       if(!Array.isArray(p)||p.length!==6||!p.every(Number.isInteger))throw Error('invalid world surface patch');
       const [x,z,w,d,y,mat]=p;
@@ -74,18 +86,26 @@ export function buildWorldLodMesh(tile,colors){
       for(let a=x;a<x+w;a++)for(let b=z;b<z+d;b++){
         const i=a*16+b;if(seen[i])throw Error('overlapping world surface patches');seen[i]=1;
       }
-      const c=colors(tile.palette[mat])||[128,128,128];
-      minY=Math.min(minY,y);maxY=Math.max(maxY,y);
-      for(const [a,b] of [[x,z],[x,z+d],[x+w,z+d],[x+w,z]]){
-        view.setFloat32(n,cx*16+a,true);view.setFloat32(n+4,y,true);view.setFloat32(n+8,cz*16+b,true);
-        for(let j=0;j<3;j++)view.setUint8(n+12+j,Math.round(Math.max(0,Math.min(255,c[j]))));
-        view.setUint8(n+15,255);n+=16;
-      }
+      quad([[x,y,z],[x,y,z+d],[x+w,y,z+d],[x+w,y,z]],colors(tile.palette[mat],0)||[128,128,128]);
+    }
+    topRanges.push([first*6,(n/64-first)*6]);
+    for(const p of sides[k]){
+      if(!Array.isArray(p)||p.length!==6||!p.every(Number.isInteger))throw Error('invalid world side patch');
+      const [x,z,face,lo,hi,mat]=p;
+      if(x<0||x>=16||z<0||z>=16||face<0||face>3||lo< -64||hi>320||lo>=hi||hi-lo>8||mat<0||mat>=tile.palette.length)
+        throw Error('world side patch outside chunk');
+      const points=[
+        [[x,lo,z],[x,lo,z+1],[x,hi,z+1],[x,hi,z]],
+        [[x+1,lo,z+1],[x+1,lo,z],[x+1,hi,z],[x+1,hi,z+1]],
+        [[x+1,lo,z],[x,lo,z],[x,hi,z],[x+1,hi,z]],
+        [[x,lo,z+1],[x+1,lo,z+1],[x+1,hi,z+1],[x,hi,z+1]]
+      ][face];
+      quad(points,colors(tile.palette[mat],1)||[128,128,128],[.72,.8,.86,.76][face]);
     }
     ranges.push([first*6,(n/64-first)*6]);
     if(n/64>first)chunkMask|=1<<k;
   }
-  return {buffer,minY:total?minY:0,maxY:total?maxY:0,ranges,chunkMask,quads:total,world:true};
+  return {buffer,minY:total?minY:0,maxY:total?maxY:0,ranges,topRanges,chunkMask,quads:total,world:true};
 }
 export function worldLodRuns(ranges,mask){
   const runs=[];
@@ -170,17 +190,17 @@ export function atlasColors(image,meta,appearance){
   const canvas=document.createElement('canvas');canvas.width=image.width;canvas.height=image.height;
   const ctx=canvas.getContext('2d',{willReadFrequently:true});ctx.drawImage(image,0,0);
   const cache=new Map();
-  return material=>{
+  return (material,face=0)=>{
     const name=typeof material==='object'?material.name:material;
     const states=typeof material==='object'?material.states:{};
-    const key=JSON.stringify([name,states]);
+    const key=JSON.stringify([name,states,face]);
     if(cache.has(key))return cache.get(key);
-    const a=appearance(name||'minecraft:stone',states||{}),tile=a.tiles[0];
+    const a=appearance(name||'minecraft:stone',states||{}),tile=a.tiles[face];
     const x=tile%meta.cols*meta.pitch+meta.pad,y=Math.floor(tile/meta.cols)*meta.pitch+meta.pad;
     const px=ctx.getImageData(x,y,meta.tile,meta.tile).data;
     let r=0,g=0,b=0,n=0;
     for(let i=0;i<px.length;i+=4)if(px[i+3]>32){r+=px[i];g+=px[i+1];b+=px[i+2];n++;}
-    const color=n?[r/n*a.tints[0][0],g/n*a.tints[0][1],b/n*a.tints[0][2]]:[128,128,128];
+    const color=n?[r/n*a.tints[face][0],g/n*a.tints[face][1],b/n*a.tints[face][2]]:[128,128,128];
     cache.set(key,color);return color;
   };
 }

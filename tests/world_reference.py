@@ -111,6 +111,14 @@ try:
         page.wait_for_function("""() => {const l=__visor.stats().lod;if(l.errors)throw Error(l.lastError);return l.wanted>0 && l.tiles===l.wanted && l.pending===0;}""",timeout=120000)
         page.wait_for_function("__visor.stats().render.lodTriangles>0",timeout=30000)
         after_lod=page.evaluate("__visor.stats()");capture_lod("on")
+        assert after_lod["lod"]["worldSideQuads"]>0 and after_lod["render"]["lodWorldSideTriangles"]>0
+        bare=page.evaluate("""() => {
+          const s=__visor.state,r=s.renderer,prev=r.resScale;r.resScale=1;
+          r.render(s.cam,{far:s.lodRadius*16+40,nearFar:s.radius*16+40,nearRadius:s.radius,lodRadius:s.lodRadius,
+              fov:s.fov,fog:s.fog,maxChunks:s.maxChunks,force:true,lodWorldSides:false});
+          const img=r.canvas.toDataURL('image/png');r.resScale=prev;return img;
+        }""")
+        (out/"world-lod-top-only.png").write_bytes(base64.b64decode(bare.split(",",1)[1]))
         assert after_lod['lod']['worldColumns']>0 and after_lod['lod']['worldUnreadable']==0
         assert before_lod['mesh']['vertices']==after_lod['mesh']['vertices']
         report['saved_world_lod']={'before':before_lod,'after':after_lod}

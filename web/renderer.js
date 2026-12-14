@@ -644,7 +644,7 @@ export class Renderer {
     }
     this.lodTiles.set(key,{tx:tile.tx,tz:tile.tz,vao,vbo,vegVao,vegVbo,vegCount:veg.count,features:veg.features,
       bytes:mesh.buffer.byteLength+veg.buffer.byteLength,minY:mesh.minY,maxY:Math.max(mesh.maxY,veg.maxY),
-      world:mesh.world||false,ranges:mesh.ranges,chunkMask:mesh.chunkMask??65535,coverage:tile.coverage||null});
+      world:mesh.world||false,ranges:mesh.ranges,topRanges:mesh.topRanges,chunkMask:mesh.chunkMask??65535,coverage:tile.coverage||null});
     this.lodVersion++;
   }
   removeLodTile(key) {
@@ -660,12 +660,12 @@ export class Renderer {
     if(this.lodCubeVbo){this.gl.deleteBuffer(this.lodCubeVbo);this.lodCubeVbo=null;this.lodCubeBytes=0;}
   }
   lodStats() {
-    let bytes=this.lodIndexBytes+this.lodCubeBytes,features=0,instances=0,worldTiles=0,worldColumns=0,worldQuads=0,worldUnreadable=0;
+    let bytes=this.lodIndexBytes+this.lodCubeBytes,features=0,instances=0,worldTiles=0,worldColumns=0,worldQuads=0,worldUnreadable=0,worldSideQuads=0,worldSideOmitted=0;
     for(const t of this.lodTiles.values()){
       bytes+=t.bytes;features+=t.features;instances+=t.vegCount;
-      if(t.world){worldTiles++;worldColumns+=t.coverage?.columns||0;worldQuads+=t.coverage?.quads||0;worldUnreadable+=t.coverage?.unreadable||0;}
+      if(t.world){worldTiles++;worldColumns+=t.coverage?.columns||0;worldQuads+=t.coverage?.quads||0;worldUnreadable+=t.coverage?.unreadable||0;worldSideQuads+=t.coverage?.sideQuads||0;worldSideOmitted+=t.coverage?.sideOmitted||0;}
     }
-    return {tiles:this.lodTiles.size,bytes,features,instances,worldTiles,worldColumns,worldQuads,worldUnreadable};
+    return {tiles:this.lodTiles.size,bytes,features,instances,worldTiles,worldColumns,worldQuads,worldUnreadable,worldSideQuads,worldSideOmitted};
   }
 
   clear() {
@@ -780,7 +780,7 @@ export class Renderer {
     const fov = opts.fov || 70;
     const lodRadius=opts.lodRadius||0, nearRadius=opts.nearRadius||0;
     const nearFar=opts.nearFar||far;
-    const lodVegetation=opts.lodVegetation!==false,lodSkirts=opts.lodSkirts!==false,lodAdaptive=opts.lodAdaptive!==false;
+    const lodVegetation=opts.lodVegetation!==false,lodSkirts=opts.lodSkirts!==false,lodAdaptive=opts.lodAdaptive!==false,lodWorldSides=opts.lodWorldSides!==false;
     const fogOn = opts.fog !== false;
     const maxChunks = opts.maxChunks || this.maxChunks || 220;
     const sectionCull = opts.sectionCull !== false;
@@ -792,7 +792,7 @@ export class Renderer {
         last.yaw === camera.yaw && last.pitch === camera.pitch &&
         last.fov === fov && last.far === far && last.fog === fogOn &&
         last.max === maxChunks && last.sectionCull === sectionCull &&
-        last.lodRadius===lodRadius && last.nearRadius===nearRadius && last.nearFar===nearFar && last.lodVersion===this.lodVersion && last.lodVegetation===lodVegetation && last.lodSkirts===lodSkirts && last.lodAdaptive===lodAdaptive &&
+        last.lodRadius===lodRadius && last.nearRadius===nearRadius && last.nearFar===nearFar && last.lodVersion===this.lodVersion && last.lodVegetation===lodVegetation && last.lodSkirts===lodSkirts && last.lodAdaptive===lodAdaptive && last.lodWorldSides===lodWorldSides &&
         last.fc0 === fogColor[0] && last.fc1 === fogColor[1] && last.fc2 === fogColor[2] &&
         last.w === width && last.h === height && last.res === this.resScale &&
         last.vis === this._visVersion && last.atlas === this._atlasVersion) {
@@ -954,7 +954,7 @@ export class Renderer {
     }
 
     // Distant simplified surface, kept outside full-resolution columns.
-    let lodDraws=0,lodTriangles=0,lodSkirtTriangles=0,lodVegetationTriangles=0,lodFarTrees=0;
+    let lodDraws=0,lodTriangles=0,lodSkirtTriangles=0,lodVegetationTriangles=0,lodFarTrees=0,lodWorldSideTriangles=0;
     const vegVisible=[];
     if(lodRadius && this.lodTiles.size) {
       gl.useProgram(this.lodProg);
@@ -975,7 +975,10 @@ export class Renderer {
            Math.abs(x*ux+y*uy+z*uz)-py>(d+pr)*tanY)continue;
         const hasFull=(x,z)=>this.grid.has(Renderer.chunkKey(x,z));
         const selected=lodRuns(t.tx,t.tz,cx,cz,nearRadius,lodRadius,hasFull);
-        const runs=t.world?worldLodRuns(t.ranges,lodMask(selected)&t.chunkMask):selected;
+        const mask=lodMask(selected)&t.chunkMask;
+        const runs=t.world?worldLodRuns(lodWorldSides?t.ranges:t.topRanges,mask):selected;
+        if(t.world&&lodWorldSides)lodWorldSideTriangles+=(runs.reduce((n,r)=>n+r[1],0)-
+          worldLodRuns(t.topRanges,mask).reduce((n,r)=>n+r[1],0))/3;
         if(!runs.length)continue;
         gl.uniform3f(u.uOffset,t.tx*64-originX,0,t.tz*64-originZ);
         gl.bindVertexArray(t.vao);
@@ -1073,10 +1076,10 @@ export class Renderer {
     gl.enable(gl.CULL_FACE);
     gl.bindVertexArray(null);
     const info = { visible: visible.length, total: this.chunks.size,
-      drawCalls: drawCalls + lodDraws + 1, submittedQuads, lodDraws, lodTriangles, lodSkirtTriangles, lodVegetationTriangles, lodFarTrees, cpuSubmitMs: performance.now() - submitStart };
+      drawCalls: drawCalls + lodDraws + 1, submittedQuads, lodDraws, lodTriangles, lodSkirtTriangles, lodVegetationTriangles, lodFarTrees, lodWorldSideTriangles, cpuSubmitMs: performance.now() - submitStart };
     this._lastDraw = {
       x: camera.x, y: camera.y, z: camera.z, yaw: camera.yaw, pitch: camera.pitch,
-      fov, far, fog: fogOn, max: maxChunks, sectionCull, lodRadius,nearRadius,nearFar,lodVersion:this.lodVersion,lodVegetation,lodSkirts,lodAdaptive,
+      fov, far, fog: fogOn, max: maxChunks, sectionCull, lodRadius,nearRadius,nearFar,lodVersion:this.lodVersion,lodVegetation,lodSkirts,lodAdaptive,lodWorldSides,
       fc0: fogColor[0], fc1: fogColor[1], fc2: fogColor[2],
       w: width, h: height, res: this.resScale,
       vis: this._visVersion, atlas: this._atlasVersion,

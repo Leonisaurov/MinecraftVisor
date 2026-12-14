@@ -52,3 +52,15 @@ assert.deepEqual(worldLodRuns(wm.ranges,32),[[6,12]]);
 const wv=new DataView(wm.buffer);assert.equal(wv.getFloat32(64,true),18);assert.equal(wv.getFloat32(68,true),80);assert.equal(wv.getFloat32(72,true),19);
 saved.patches[5].push([2,3,1,1,82,0]);assert.throws(()=>buildLodMesh(saved,()=>[]));
 console.log('OK saved-world LOD: sparse rectangles, exact ranges, overlap validation');
+
+const wallTile={...saved,patches:Array.from({length:16},()=>[]),sides:Array.from({length:16},()=>[])};
+wallTile.patches[0]=[[0,0,1,1,5,0]];
+wallTile.sides[0]=[[0,0,0,4,5,0]];
+const wallMesh=buildLodMesh(wallTile,()=>[100,100,100]);
+assert.deepEqual(wallMesh.ranges[0],[0,12]);assert.deepEqual(wallMesh.topRanges[0],[0,6]);
+const wallView=new DataView(wallMesh.buffer);
+assert.equal(wallView.getFloat32(68,true),4);
+assert.equal(wallView.getFloat32(64,true),0);
+assert.equal(wallView.getUint8(76),72);
+wallTile.sides[0][0][3]=-20;assert.throws(()=>buildLodMesh(wallTile,()=>[]));
+console.log('OK saved-world side band: real extent, top-only ranges and shade');

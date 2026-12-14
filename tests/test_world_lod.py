@@ -24,7 +24,10 @@ class TestWorldLOD(unittest.TestCase):
         fake=Fake({(-4,-4):c,(-3,-4):{"sections":[low],"decode_errors":[{"cy":0}]}})
         tile=build_world_tile(fake,-1,-1)
         self.assertEqual(fake.calls,[(-4,-4),(-3,-4)])
-        self.assertEqual(tile["coverage"],{"indexed":2,"decoded":1,"unreadable":1,"columns":255,"quads":len(tile["patches"][0])})
+        self.assertEqual({k:tile["coverage"][k] for k in ("indexed","decoded","unreadable","columns","quads")},
+                         {"indexed":2,"decoded":1,"unreadable":1,"columns":255,"quads":len(tile["patches"][0])})
+        self.assertGreater(tile["coverage"]["sideQuads"],0)
+        self.assertTrue(all(not p for p in tile["sides"][1:]))
         rebuilt=[None]*256
         for x,z,w,d,y,m in tile["patches"][0]:
             for a in range(x,x+w):
@@ -46,3 +49,18 @@ class TestWorldLOD(unittest.TestCase):
         secondary=make_section(0,[(1,2,2,1)],["air","water"])
         sec={**primary,"storages":[primary,secondary]}
         self.assertEqual(top_columns({"sections":[sec]})[18],(3,{"name":"minecraft:water","states":{}}))
+
+    def test_side_band_only_real_voxels_and_no_interior(self):
+        # Column (15,0) is discontinuous; adjacent chunk has a solid top at 2.
+        # The top at 5 exposes only the voxel at y4, NOT an invented wall.
+        a=make_section(0,[(15,0,0,1),(15,4,0,1)],["air","stone"])
+        b=make_section(0,[(0,1,0,1)],["air","stone"])
+        tile=build_world_tile(Fake({(0,0):{"sections":[a]},(1,0):{"sections":[b]}}),0,0)
+        self.assertIn([15,0,1,4,5,0],tile["sides"][0])
+        self.assertFalse(any(p[0:3]==[15,0,1] and p[3]<4 for p in tile["sides"][0]))
+        # Air gaps cannot be bridged on any other face either.
+        self.assertTrue(all(p[4]-p[3]==1 for p in tile["sides"][0]))
+        full=make_section(0,[(x,0,z,1) for x in range(16) for z in range(16)],["air","stone"])
+        adjacent=build_world_tile(Fake({(0,0):{"sections":[full]},(1,0):{"sections":[full]}}),0,0)
+        self.assertFalse(any(p[0]==15 and p[2]==1 for p in adjacent["sides"][0]))
+        self.assertFalse(any(p[0]==0 and p[2]==0 for p in adjacent["sides"][4]))
