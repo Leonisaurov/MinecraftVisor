@@ -1,42 +1,48 @@
-// Explicit, restricted skeletal clip evaluator. Never execute pack strings.
-const n='[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?';
-const wave=new RegExp('^math\\.(cos|sin)\\(query\\.anim_time\\s*\\*\\s*('+n+')\\)\\s*\\*\\s*('+n+')$');
+// Restricted animation evaluator. Never execute arbitrary pack strings.
+import {compileMolang} from './molang.js';
 const valid=x=>Number.isFinite(x)&&Math.abs(x)<=1e6;
-function component(v){
-  if(valid(v))return ()=>v;
-  if(typeof v!=='string'||v.length>160)throw Error('unsupported rotation value');
-  const m=wave.exec(v.trim());
-  if(!m||!valid(Number(m[2]))||!valid(Number(m[3])))throw Error('unsupported animation expression');
-  const trig=Math[m[1]],frequency=Number(m[2]),amplitude=Number(m[3]);
-  return t=>trig(t*frequency*Math.PI/180)*amplitude;
-}
 const channels=['rotation','position','scale'];
-const axisLimit=(kind,x)=>Number.isFinite(x)&&(kind==='scale'?x>=0&&x<=16:Math.abs(x)<=1e6);
+const axisLimit=(kind,x)=>valid(x)&&(kind!=='scale'||x>=0&&x<=16);
 function values(v,kind){
-  if(kind==='scale'&&typeof v==='number')v=[v,v,v];
+  if(typeof v==='number'||typeof v==='string')v=[v,v,v];
+  if(Array.isArray(v)&&v.length===1)v=[v[0],v[0],v[0]];
   if(!Array.isArray(v)||v.length!==3)throw Error('channel must have three axes');
   return v;
 }
 function vector(v,kind){
   const parts=values(v,kind).map(x=>{
-    if(kind==='scale'&&!axisLimit(kind,x))throw Error('unsupported scale');
-    return component(x);
+    if(typeof x==='number'){
+      if(!axisLimit(kind,x))throw Error('unsupported channel value');
+      return ()=>x;
+    }
+    return compileMolang(x);
   });
-  return t=>parts.map(f=>f(t));
+  return (t,f=0)=>parts.map(fn=>{
+    const x=fn({anim_time:t,key_frame_lerp_time:f});
+    if(!axisLimit(kind,x))throw Error('channel value outside supported range');
+    return x;
+  });
 }
 function track(v,kind){
-  if(Array.isArray(v)||(kind==='scale'&&typeof v==='number'))return {sample:vector(v,kind),end:0};
-  if(!v||typeof v!=='object')throw Error('invalid rotation track');
-  const keys=Object.entries(v).map(([t,p])=>[Number(t),values(p,kind)]).sort((a,b)=>a[0]-b[0]);
-  if(!keys.length||keys.length>1024||keys.some(([t,p],i)=>!valid(t)||t<0||i&&t===keys[i-1][0]||!Array.isArray(p)||p.length!==3||!p.every(x=>axisLimit(kind,x))))
-    throw Error('unsupported rotation keyframe');
-  return {end:keys.at(-1)[0],sample:t=>{
-    if(t<=keys[0][0])return keys[0][1].slice();
-    for(let i=1;i<keys.length;i++)if(t<=keys[i][0]){
-      const [a,p]=keys[i-1],[b,q]=keys[i],f=(t-a)/(b-a);
-      return p.map((x,k)=>x+(q[k]-x)*f);
+  if(Array.isArray(v)||typeof v==='number'||typeof v==='string')return {sample:vector(v,kind),end:0};
+  if(!v||typeof v!=='object')throw Error('invalid animation track');
+  const keys=Object.entries(v).map(([t,p])=>{
+    if(!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(t))throw Error('invalid key time');
+    if(p&&typeof p==='object'&&!Array.isArray(p)){
+      if(Object.keys(p).some(k=>!['pre','post','lerp_mode'].includes(k))||p.lerp_mode&&p.lerp_mode!=='linear'||p.pre===undefined&&p.post===undefined)
+        throw Error('unsupported keyframe interpolation');
+      return [Number(t),vector(p.pre??p.post,kind),vector(p.post??p.pre,kind)];
     }
-    return keys.at(-1)[1].slice();
+    const fn=vector(p,kind);return [Number(t),fn,fn];
+  }).sort((a,b)=>a[0]-b[0]);
+  if(!keys.length||keys.length>1024||keys.some(([t],i)=>!valid(t)||t<0||i&&t===keys[i-1][0]))throw Error('invalid keyframes');
+  return {end:keys.at(-1)[0],sample:t=>{
+    if(t<keys[0][0])return keys[0][1](t,0);
+    for(let i=1;i<keys.length;i++)if(t<keys[i][0]){
+      const [a,,post]=keys[i-1],[b,pre]=keys[i],f=(t-a)/(b-a);
+      const p=post(t,f),q=pre(t,f);return p.map((x,k)=>x+(q[k]-x)*f);
+    }
+    return keys.at(-1)[2](t,0);
   }};
 }
 export function compileRotationClip(data,boneNames){
@@ -57,9 +63,30 @@ export function compileRotationClip(data,boneNames){
     if(length>0)t=data.loop?t%length:Math.min(t,length);
     const result=Object.create(null);
     for(const [name,row] of tracks){
-      // Preserve the established rotation-only API for existing clients.
       if(Object.keys(row).length===1&&row.rotation)result[name]=row.rotation.sample(t);
       else result[name]=Object.fromEntries(Object.entries(row).map(([k,tr])=>[k,tr.sample(t)]));
+    }
+    return result;
+  }};
+}
+// Explicit preview layer stack. Rotation/position are additive deltas;
+// scale is blended from identity and multiplied. No controller execution.
+export function mixClips(layers){
+  if(!Array.isArray(layers)||!layers.length||layers.length>8||layers.some(l=>typeof l.clip?.sample!=='function'||!Number.isFinite(l.weight)||l.weight<0||l.weight>1))throw Error('invalid preview layers');
+  return {clock:'preview',sample(t){
+    const result=Object.create(null);
+    for(const {clip,weight} of layers){
+      if(weight===0)continue;
+      for(const [bone,value] of Object.entries(clip.sample(t))){
+        const row=Array.isArray(value)?{rotation:value}:value;
+        const dest=result[bone]??(result[bone]=Object.create(null));
+        for(const kind of channels){
+          if(!row[kind])continue;
+          const base=dest[kind]??[kind==='scale'?1:0,kind==='scale'?1:0,kind==='scale'?1:0];
+          dest[kind]=base.map((x,i)=>kind==='scale'?x*(1+(row[kind][i]-1)*weight):x+row[kind][i]*weight);
+          if(!dest[kind].every(x=>axisLimit(kind,x)))throw Error('mixed channel out of range');
+        }
+      }
     }
     return result;
   }};

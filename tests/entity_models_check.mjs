@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {buildEntityMesh,rotateAround,actorYaw,eligibleEntity,poseEntityMesh,bonePalette,rigVertexData,rigBoxes,paletteRadius} from '../web/entity_models.js';
-import {compileRotationClip} from '../web/entity_pose.js';
+import {compileRotationClip,mixClips} from '../web/entity_pose.js';
 const near=(a,b)=>assert.ok(Math.abs(a-b)<1e-6,`${a} != ${b}`);
 const geom={description:{texture_width:32,texture_height:32},bones:[
   {name:'parent',pivot:[0,0,0],rotation:[0,0,90]},
@@ -63,3 +63,14 @@ for(let i=0;i<rig.rig.indices.length;i++){
 }
 assert.ok(paletteRadius(rigBoxes(rig.rig),rows)>=Math.max(...Array.from({length:out.length/6},(_,i)=>Math.hypot(...out.subarray(i*6,i*6+3)))));
 console.log('OK GPU palette: affine rows, source vertex packing and conservative bounds');
+
+const discontinuous=compileRotationClip({bones:{child:{scale:{'0.5':{pre:1,post:2},'1':1}}}},['child']);
+near(discontinuous.sample(.49).child.scale[0],1);
+near(discontinuous.sample(.5).child.scale[0],2);
+near(discontinuous.sample(.75).child.scale[0],1.5);
+const wave=compileRotationClip({bones:{child:{rotation:{'0':{post:['180 * (0.2 + 0.07 * math.sin(query.key_frame_lerp_time * 180))',0,0]},'1':{pre:['180 * (0.2 + 0.07 * math.sin(query.key_frame_lerp_time * 180))',0,0]}}}}},['child']);
+near(wave.sample(.5).child[0],48.6);
+const mixed=mixClips([{clip:trs,weight:.5},{clip:clip,weight:1}]).sample(1);
+near(mixed.child.position[0],2);near(mixed.child.scale[0],1.25);near(mixed.child.rotation[1],45);
+assert.throws(()=>mixClips([{clip,weight:2}]));
+console.log('OK keyframe pre/post, dynamic interpolation and explicit layer stack');

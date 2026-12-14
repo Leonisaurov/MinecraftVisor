@@ -1,5 +1,5 @@
 import { buildEntityMesh, loadEntityImage } from './entity_models.js';
-import { compileRotationClip } from './entity_pose.js';
+import { compileRotationClip, mixClips } from './entity_pose.js';
 // MinecraftVisor · aplicación web
 import { Renderer } from './renderer.js';
 import { LodStream, atlasColors } from './lod.js';
@@ -154,7 +154,11 @@ async function initRenderer() {
     for(const model of manifest.models){
       try {
         let clip=null;
-        if(model.previewAnimation)try{clip=compileRotationClip(model.previewAnimation.data,model.geometry.bones.map(b=>b.name));}catch(e){console.warn('Animación no soportada '+model.id+': '+String(e));}
+        if(model.previewAnimation||model.previewLayers)try{
+          const names=model.geometry.bones.map(b=>b.name);
+          const base=model.previewAnimation?compileRotationClip(model.previewAnimation.data,names):null;
+          clip=model.previewLayers?mixClips([...(base?[{clip:base,weight:1}]:[]),...model.previewLayers.map(l=>({clip:compileRotationClip(l.data,names),weight:l.weight}))]):base;
+        }catch(e){console.warn('Animación no soportada '+model.id+': '+String(e));}
         const mesh=buildEntityMesh(model.geometry,model.twoSidedBones||[],!!clip),image=await loadEntityImage(model.texture);
         state.renderer.setEntityModel(model.id,mesh,image,clip);
       } catch(e){console.warn('Modelo no soportado '+model.id+': '+String(e));}

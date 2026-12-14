@@ -29,6 +29,7 @@ jobs:
           node tests/lighting_check.mjs
           node tests/atlas_animation_check.mjs
           node tests/biome_tint_check.mjs
+          node tests/molang_check.mjs
           node tests/entity_models_check.mjs
       - name: Archive exact source revision
         run: git archive --format=zip --output=visor-source.zip HEAD
@@ -331,6 +332,7 @@ jobs:
             resource_pack/models/entity/bat_v2.geo.json
             resource_pack/textures/entity/bat_v2.png
             resource_pack/animations/bat.animation.json
+            resource_pack/animations/sheep.animation.json
           persist-credentials: false
       - name: Import and render original chicken model
         shell: bash
@@ -360,6 +362,9 @@ jobs:
             sleep .2
           done
           PYTHONPATH=. python tests/bat_browser.py entity-evidence
+          node tests/molang_check.mjs entity-reference/resource_pack/animations/sheep.animation.json >entity-evidence/molang.log
+          python tools/build_entity_models.py --pack entity-reference/resource_pack --entity minecraft:chicken --client minecraft:chicken=entity/chicken.entity.json --geometry geometry.chicken.v1.12=models/entity/chicken.geo.json --two-sided 'minecraft:chicken=leg*' --animation 'minecraft:chicken=animations/chicken.animation.json#animation.chicken.move' --layer 'minecraft:chicken=animations/chicken.animation.json#animation.chicken.baby_transform@0.5' >entity-evidence/layer-import.json
+          PYTHONPATH=. python tests/entity_layer_browser.py entity-evidence
       - uses: actions/upload-artifact@v4
         if: always()
         with:
