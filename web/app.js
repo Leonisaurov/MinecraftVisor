@@ -35,6 +35,7 @@ const state = {
   entities: [],
   showEntities: true,
   fog: true,
+  animateTextures: false,
   lighting: false, // experimental local light reconstruction
   running: false,
   lastT: 0,
@@ -137,6 +138,10 @@ async function initRenderer() {
   });
   state.renderer = new Renderer(glCanvas, null);
   state.renderer.setAtlas(state.atlasImage, atlasMeta());
+  try {
+    const manifest=await fetch('assets/atlas-animation.json').then(r=>{if(!r.ok)throw Error('atlas animation HTTP '+r.status);return r.json();});
+    $('animate-textures').disabled=state.renderer.setAnimations(manifest)===0;
+  } catch(e){console.warn('Texturas animadas no disponibles:',String(e));}
   const colors=atlasColors(state.atlasImage,atlasMeta(),appearance);
   state.lod=new LodStream(state.renderer,colors);
   state.resScale = state.renderer.resScale;
@@ -605,6 +610,7 @@ function loop(t) {
   moveCamera(dt);
   ensureChunks();
   processUploads();
+  if(state.animateTextures)state.renderer.animateAtlas(t);
   const lodOpts=renderOpts();
   state.lod?.update(Math.floor(state.cam.x/16),Math.floor(state.cam.z/16),
     state.radius,lodOpts.lodRadius,state.pending.size===0);
@@ -632,7 +638,7 @@ function saveSettings() {
       sens: state.sens, speed: state.speed, radius: state.radius,
       sprintMult: state.sprintMult,
       invertY: state.invertY, showEntities: state.showEntities,
-      fog: state.fog, smooth: state.smooth, lodRadius:state.lodRadius, lighting:state.lighting,
+      fog: state.fog, smooth: state.smooth, lodRadius:state.lodRadius, lighting:state.lighting, animateTextures:state.animateTextures,
     }));
   } catch { /* almacenamiento no disponible (modo privado) */ }
 }
@@ -651,6 +657,7 @@ function loadSettings() {
     if (typeof s.invertY === 'boolean') state.invertY = s.invertY;
     if (typeof s.showEntities === 'boolean') state.showEntities = s.showEntities;
     if ([0,16,24,32].includes(s.lodRadius)) state.lodRadius=s.lodRadius;
+    if (typeof s.animateTextures === 'boolean') state.animateTextures=s.animateTextures;
     if (typeof s.lighting === 'boolean') state.lighting=s.lighting;
     if (typeof s.fog === 'boolean') state.fog = s.fog;
     if (typeof s.smooth === 'boolean') state.smooth = s.smooth;
@@ -965,6 +972,7 @@ function syncSettingsUI() {
   $('show-entities').checked = state.showEntities;
   $('show-fog').checked = state.fog;
   $('world-lighting').checked=state.lighting;
+  $('animate-textures').checked=state.animateTextures;
 }
 
 function resetSettings() {
@@ -978,6 +986,7 @@ function resetSettings() {
   state.showEntities = true;
   state.fog = true;
   if(state.lighting){state.lighting=false;resetChunks();}
+  state.animateTextures=false;state.renderer?.stopAnimations();
   state.maxChunks = maxChunksForRadius(state.radius);
   state.scanT = 0;
   saveSettings();
@@ -1208,6 +1217,7 @@ function bindViewerUI() {
     a.href = url;
     a.click();
   });
+  $('animate-textures').addEventListener('change',e=>{state.animateTextures=e.target.checked;if(!state.animateTextures)state.renderer?.stopAnimations();saveSettings();});
   $('world-lighting').addEventListener('change',e=>{state.lighting=e.target.checked;saveSettings();resetChunks();});
   $('show-fog').addEventListener('change', (e) => { state.fog = e.target.checked; saveSettings(); });
   $('btn-reset-settings').addEventListener('click', resetSettings);
@@ -1308,6 +1318,7 @@ window.__visor = {
       meshes: state.renderer ? state.renderer.chunks.size : 0,
       mesh: state.renderer ? state.renderer.meshStats() : null,
       lod: state.lod?.stats() || null,
+      animation:state.renderer?.animationStats()||null,
       render: state.lastInfo,
       unsupportedLayers: [...state.chunks.values()].reduce((n, c) => n + (c.unsupportedLayers || 0), 0),
       entities: state.entities.length,

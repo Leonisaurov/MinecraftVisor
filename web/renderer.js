@@ -1,3 +1,4 @@
+import { AtlasAnimator } from './atlas_animation.js';
 import { buildLodMesh, lodRuns, lodIndices, lodSkirtRuns, lodMask, lodCube, buildLodVegetation, lodTreeTier, TREE_STRIDE } from './lod.js';
 // Renderer WebGL2: mallas de chunks, cielo degradado, niebla y cámara.
 
@@ -393,6 +394,7 @@ export class Renderer {
   setAtlas(image, meta) {
     const gl = this.gl;
     this.atlasMeta = meta;
+    this.atlasImage=image;
     gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
     gl.generateMipmap(gl.TEXTURE_2D);
@@ -414,6 +416,36 @@ export class Renderer {
     }
     this._atlasVersion++;
   }
+
+  setAnimations(manifest) {
+    this.stopAnimations();
+    this.animator=new AtlasAnimator(manifest,this.atlasMeta);
+    return this.animator.tracks.length;
+  }
+
+  animateAtlas(ms) {
+    if(!this.animator?.tracks.length)return false;
+    const gl=this.gl;
+    let bound=false;
+    const changed=this.animator.update(ms,(tile,levels)=>{
+      if(!bound){gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,this.atlasTex);bound=true;}
+      const m=this.atlasMeta,x=(tile%m.cols)*m.pitch,y=Math.floor(tile/m.cols)*m.pitch;
+      for(let level=0;level<levels.length;level++){
+        const size=m.pitch>>level;
+        gl.texSubImage2D(gl.TEXTURE_2D,level,x>>level,y>>level,size,size,gl.RGBA,gl.UNSIGNED_BYTE,levels[level]);
+      }
+    });
+    if(changed)this._atlasVersion++;
+    return changed>0;
+  }
+
+  stopAnimations() {
+    if(!this.animator?.active)return;
+    this.setAtlas(this.atlasImage,this.atlasMeta);
+    this.animator.reset();
+  }
+
+  animationStats(){return this.animator?.stats()||{tracks:0,uploads:0,bytes:0,active:false};}
 
   resize() {
     // leer clientWidth fuerza layout: solo se hace cuando algo cambió

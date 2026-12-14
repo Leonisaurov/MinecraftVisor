@@ -261,3 +261,16 @@ python3 tools/extract_block_geometry.py --models models_blocks.brarchive \
 
 El visor las renderiza con la familia `geo` del mesher (UV explícita por cara,
 tamaños negativos para espejar y rotación alrededor del pivote).
+
+### Texturas animadas (opcional)
+
+El atlas incluido solo conserva los primeros fotogramas. Para importar flipbooks desde un resource pack que corresponda al atlas, instala Pillow y ejecuta:
+
+```sh
+python -m pip install pillow
+python tools/build_animations.py --pack /ruta/resource_pack --atlas-map web/assets/atlas-map.json --out web/assets/atlas-animation.json
+```
+
+Activa «Texturas animadas» en los ajustes. El visor respeta el orden y duración de fotogramas, e interpola a 20 Hz cuando `blend_frames` está habilitado. No vuelve a mallar el terreno; actualiza solo los tiles y sus dos mipmaps. El importador informa de entradas sin imagen o sin correspondencia inequívoca en el atlas. No incluye los fotogramas vanilla que no estaban en el ZIP. Usa el pack del que se construyó el atlas; variantes complejas y animaciones de entidades no están cubiertas.
+
+Referencia: [Microsoft Learn: Create an Animated Block Texture](https://learn.microsoft.com/en-us/minecraft/creator/documents/createanimatedblocktexture).
