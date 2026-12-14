@@ -96,31 +96,31 @@ export function lodCube(){
   ];
   return new Float32Array(faces.flatMap(([p,shade])=>[0,1,2,0,2,3].flatMap(i=>[...p[i],shade])));
 }
+export const TREE_STRIDE=24;
+// A tile switches to a single canopy box only when its nearest chunk is far.
+export function lodTreeTier(tx,tz,cx,cz,near){
+  const dx=Math.max(tx*4-cx,0,cx-(tx*4+3));
+  const dz=Math.max(tz*4-cz,0,cz-(tz*4+3));
+  return Math.max(dx,dz)>near+8 ? 1 : 0;
+}
 export function buildLodVegetation(tile,colors){
   const features=tile.features||[];
   if(!Array.isArray(features)||features.length>4096)throw Error('invalid LOD features');
-  const count=features.reduce((n,f)=>n+(f[5]?3:1),0);
-  const buffer=new ArrayBuffer(count*20),v=new DataView(buffer);
+  const buffer=new ArrayBuffer(features.length*TREE_STRIDE),v=new DataView(buffer);
   let offset=0,maxY=-Infinity;
-  function box(x,y,z,w,h,d,chunk,color){
-    v.setFloat32(offset,x,true);v.setFloat32(offset+4,y,true);v.setFloat32(offset+8,z,true);
-    [w,h,d,chunk,...color.map(c=>Math.round(Math.max(0,Math.min(255,c)))),255]
-      .forEach((val,i)=>v.setUint8(offset+12+i,val));
-    maxY=Math.max(maxY,y+h);offset+=20;
-  }
+  const rgb=(c)=>c.map(n=>Math.round(Math.max(0,Math.min(255,n))));
   for(const f of features){
     if(!Array.isArray(f)||f.length!==6||!f.every(Number.isInteger))throw Error('invalid LOD feature');
     const [x,z,y,h,log,leaf]=f;
     if(x<2||x>61||z<2||z>61||x%16<2||x%16>13||z%16<2||z%16>13||y<0||y>320||h<2||h>6)throw Error('LOD feature out of bounds');
     const chunk=(x>>4)*4+(z>>4);
-    box(x,y,z,1,h,1,chunk,colors(tile.palette[log])||[90,70,50]);
-    if(leaf){
-      const c=colors(tile.palette[leaf])||[50,100,35];
-      box(x-2,y+h-3,z-2,5,2,5,chunk,c);
-      box(x-1,y+h-1,z-1,3,2,3,chunk,c);
-    }
+    v.setFloat32(offset,x,true);v.setFloat32(offset+4,y,true);v.setFloat32(offset+8,z,true);
+    const trunk=rgb(colors(tile.palette[log])||[90,70,50]);
+    const crown=leaf?rgb(colors(tile.palette[leaf])||[50,100,35]):trunk;
+    [h,chunk,leaf?1:0,0,...trunk,255,...crown,255].forEach((n,i)=>v.setUint8(offset+12+i,n));
+    offset+=TREE_STRIDE;maxY=Math.max(maxY,y+h+(leaf?1:0));
   }
-  return {buffer,count,features:features.length,maxY};
+  return {buffer,count:features.length,features:features.length,maxY};
 }
 export function atlasColors(image,meta,appearance){
   const canvas=document.createElement('canvas');canvas.width=image.width;canvas.height=image.height;

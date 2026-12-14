@@ -18,6 +18,7 @@ const gl = new Proxy({}, {
     if (prop in CONST) return CONST[prop];
     if (prop === 'drawElements') return (...a) => calls.push(['drawElements', ...a]);
     if (prop === 'uniform3f' || prop === 'uniformMatrix4fv') return (...a) => calls.push([prop, ...a.map(v => ArrayBuffer.isView(v) ? Array.from(v) : v)]);
+    if (prop === 'drawArraysInstanced') return (...a) => calls.push(['drawArraysInstanced', ...a]);
     if (prop === 'drawArrays') return (...a) => calls.push(['drawArrays', ...a]);
     if (prop === 'getShaderParameter' || prop === 'getProgramParameter') return () => true;
     if (prop === 'getAttribLocation') return (_p, n) => ({ aPos: 0, aUV: 1, aColor: 2 }[n] ?? -1);
@@ -157,3 +158,15 @@ if(covered.lodTriangles!==0||baselineTriangles<=0)throw Error('LOD overlapping f
 rrLOD.clear();
 if(rrLOD.lodStats().bytes!==0||rrLOD.lodTiles.size!==0)throw Error('LOD GPU lifecycle');
 console.log('OK renderer: shared indexed LOD, full-resolution exclusion, GPU lifecycle');
+
+const rt=new Renderer(canvas,null);
+rt.setAtlas({width:1280,height:420},{cols:64,tile:16,pad:2,pitch:20,width:1280,height:420});
+const distant={...makeTile(0,-6),features:[[2,2,66,5,1,1]]};
+rt.setLodTile(distant,()=>[80,140,50]);
+const rc={x:8,y:80,z:8,yaw:0,pitch:0};
+const detailed=rt.render(rc,{far:550,nearRadius:6,lodRadius:32,force:true,lodAdaptive:false});
+calls.length=0;
+const adaptive=rt.render(rc,{far:550,nearRadius:6,lodRadius:32,force:true});
+if(detailed.lodVegetationTriangles!==36||adaptive.lodVegetationTriangles!==12||adaptive.lodFarTrees!==1)throw Error('adaptive vegetation accounting');
+if(!calls.some(c=>c[0]==='drawArraysInstanced'&&c[3]===36&&c[4]===1))throw Error('far draw not reduced');
+console.log('OK renderer: adaptive distant trees 36 -> 12 submitted triangles');

@@ -171,6 +171,21 @@ jobs:
                     const img=r.canvas.toDataURL("image/png");r.resScale=prev;return img;
                   }""")
                   (out/"lod-bare.png").write_bytes(base64.b64decode(bare.split(",",1)[1]))
+                  tree_ab=page.evaluate("""() => {
+                    const s=__visor.state,r=s.renderer,gl=r.gl;
+                    const opts={far:s.lodRadius*16+40,nearFar:s.radius*16+40,nearRadius:s.radius,lodRadius:s.lodRadius,fov:s.fov,fog:s.fog,maxChunks:s.maxChunks,force:true};
+                    const result={};
+                    for(const adaptive of [false,true]){
+                      const samples=[];
+                      for(let i=0;i<4;i++){gl.finish();const start=performance.now();const info=r.render(s.cam,{...opts,lodAdaptive:adaptive});gl.finish();samples.push({...info,syncMs:performance.now()-start});}
+                      result[adaptive?'adaptive':'detailed']={samples,image:r.canvas.toDataURL('image/png')};
+                    }
+                    return result;
+                  }""")
+                  for name,row in tree_ab.items():
+                      (out/("trees-"+name+".png")).write_bytes(base64.b64decode(row.pop("image").split(",",1)[1]))
+                  assert tree_ab["adaptive"]["samples"][0]["lodVegetationTriangles"] < tree_ab["detailed"]["samples"][0]["lodVegetationTriangles"]
+                  (out/"tree-ab.json").write_text(json.dumps(tree_ab,indent=2))
                   page.evaluate("""() => {
                     const el=document.getElementById('lod-distance');el.value='0';el.dispatchEvent(new Event('change'));
                   }""")

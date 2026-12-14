@@ -1,4 +1,4 @@
-import { buildLodMesh, lodRuns, lodIndices, lodSkirtRuns, lodMask, lodCube, buildLodVegetation } from './lod.js';
+import { buildLodMesh, lodRuns, lodIndices, lodSkirtRuns, lodMask, lodCube, buildLodVegetation, lodTreeTier, TREE_STRIDE } from './lod.js';
 // Renderer WebGL2: mallas de chunks, cielo degradado, niebla y cámara.
 
 function perspective(out, fovy, aspect, near, far) {
@@ -151,22 +151,34 @@ const LOD_VEG_VS = `#version 300 es
 precision highp int;
 layout(location=0) in vec4 aCube;
 layout(location=1) in vec3 aBase;
-layout(location=2) in vec3 aSize;
-layout(location=3) in vec3 aRGB;
-layout(location=4) in uint aChunk;
+layout(location=2) in uvec3 aTree; // height, chunk, has leaves
+layout(location=3) in vec3 aTrunk;
+layout(location=4) in vec3 aCrown;
 uniform mat4 uViewProj;
 uniform vec3 uOffset;
 uniform vec3 uCam;
 uniform uint uChunkMask;
+uniform int uTreeTier;
 out vec3 vRGB;
 out float vDist;
 void main(){
-  if((uChunkMask & (1u<<aChunk))==0u){
+  int part=gl_VertexID/36;
+  bool leafy=aTree.z!=0u;
+  if((uChunkMask & (1u<<aTree.y))==0u || (!leafy && part>0)){
     gl_Position=vec4(2.0,2.0,2.0,1.0);vRGB=vec3(0.0);vDist=0.0;return;
   }
-  vec3 p=aBase+aCube.xyz*aSize+uOffset;
+  float h=float(aTree.x);
+  vec3 base=aBase,size=vec3(1.0,h,1.0),color=aTrunk;
+  if(leafy && uTreeTier==1){
+    base+=vec3(-2.0,h-3.0,-2.0);size=vec3(5.0,4.0,5.0);color=aCrown;
+  }else if(part==1){
+    base+=vec3(-2.0,h-3.0,-2.0);size=vec3(5.0,2.0,5.0);color=aCrown;
+  }else if(part==2){
+    base+=vec3(-1.0,h-1.0,-1.0);size=vec3(3.0,2.0,3.0);color=aCrown;
+  }
+  vec3 p=base+aCube.xyz*size+uOffset;
   gl_Position=uViewProj*vec4(p,1.0);
-  vRGB=aRGB*aCube.w;vDist=length(p-uCam);
+  vRGB=color*aCube.w;vDist=length(p-uCam);
 }`;
 const LOD_FS = `#version 300 es
 precision highp float;
@@ -575,12 +587,14 @@ export class Renderer {
     if(veg.count){
       if(!this.lodVegProg){
         this.lodVegProg=program(gl,LOD_VEG_VS,LOD_FS);
-        this.lodVegLoc=Object.fromEntries(['uViewProj','uOffset','uCam','uFogColor','uFogNear','uFogFar','uChunkMask']
+        this.lodVegLoc=Object.fromEntries(['uViewProj','uOffset','uCam','uFogColor','uFogNear','uFogFar','uChunkMask','uTreeTier']
           .map(k=>[k,gl.getUniformLocation(this.lodVegProg,k)]));
       }
       if(!this.lodCubeVbo){
         this.lodCubeVbo=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,this.lodCubeVbo);
-        const cube=lodCube();this.lodCubeBytes=cube.byteLength;
+        const unit=lodCube(),cube=new Float32Array(unit.length*3);
+        for(let i=0;i<3;i++)cube.set(unit,i*unit.length);
+        this.lodCubeBytes=cube.byteLength;
         gl.bufferData(gl.ARRAY_BUFFER,cube,gl.STATIC_DRAW);
       }
       vegVao=gl.createVertexArray();vegVbo=gl.createBuffer();
@@ -588,10 +602,10 @@ export class Renderer {
       gl.bindBuffer(gl.ARRAY_BUFFER,this.lodCubeVbo);gl.enableVertexAttribArray(0);
       gl.vertexAttribPointer(0,4,gl.FLOAT,false,16,0);
       gl.bindBuffer(gl.ARRAY_BUFFER,vegVbo);gl.bufferData(gl.ARRAY_BUFFER,veg.buffer,gl.STATIC_DRAW);
-      for(const [index,size,type,normalized,offset] of [[1,3,gl.FLOAT,false,0],[2,3,gl.UNSIGNED_BYTE,false,12],[3,3,gl.UNSIGNED_BYTE,true,16]]){
-        gl.enableVertexAttribArray(index);gl.vertexAttribPointer(index,size,type,normalized,20,offset);gl.vertexAttribDivisor(index,1);
+      for(const [index,size,type,normalized,offset] of [[1,3,gl.FLOAT,false,0],[3,3,gl.UNSIGNED_BYTE,true,16],[4,3,gl.UNSIGNED_BYTE,true,20]]){
+        gl.enableVertexAttribArray(index);gl.vertexAttribPointer(index,size,type,normalized,TREE_STRIDE,offset);gl.vertexAttribDivisor(index,1);
       }
-      gl.enableVertexAttribArray(4);gl.vertexAttribIPointer(4,1,gl.UNSIGNED_BYTE,20,15);gl.vertexAttribDivisor(4,1);
+      gl.enableVertexAttribArray(2);gl.vertexAttribIPointer(2,3,gl.UNSIGNED_BYTE,TREE_STRIDE,12);gl.vertexAttribDivisor(2,1);
       gl.bindVertexArray(null);
     }
     this.lodTiles.set(key,{tx:tile.tx,tz:tile.tz,vao,vbo,vegVao,vegVbo,vegCount:veg.count,features:veg.features,
@@ -728,7 +742,7 @@ export class Renderer {
     const fov = opts.fov || 70;
     const lodRadius=opts.lodRadius||0, nearRadius=opts.nearRadius||0;
     const nearFar=opts.nearFar||far;
-    const lodVegetation=opts.lodVegetation!==false,lodSkirts=opts.lodSkirts!==false;
+    const lodVegetation=opts.lodVegetation!==false,lodSkirts=opts.lodSkirts!==false,lodAdaptive=opts.lodAdaptive!==false;
     const fogOn = opts.fog !== false;
     const maxChunks = opts.maxChunks || this.maxChunks || 220;
     const sectionCull = opts.sectionCull !== false;
@@ -740,7 +754,7 @@ export class Renderer {
         last.yaw === camera.yaw && last.pitch === camera.pitch &&
         last.fov === fov && last.far === far && last.fog === fogOn &&
         last.max === maxChunks && last.sectionCull === sectionCull &&
-        last.lodRadius===lodRadius && last.nearRadius===nearRadius && last.nearFar===nearFar && last.lodVersion===this.lodVersion && last.lodVegetation===lodVegetation && last.lodSkirts===lodSkirts &&
+        last.lodRadius===lodRadius && last.nearRadius===nearRadius && last.nearFar===nearFar && last.lodVersion===this.lodVersion && last.lodVegetation===lodVegetation && last.lodSkirts===lodSkirts && last.lodAdaptive===lodAdaptive &&
         last.fc0 === fogColor[0] && last.fc1 === fogColor[1] && last.fc2 === fogColor[2] &&
         last.w === width && last.h === height && last.res === this.resScale &&
         last.vis === this._visVersion && last.atlas === this._atlasVersion) {
@@ -902,7 +916,7 @@ export class Renderer {
     }
 
     // Distant simplified surface, kept outside full-resolution columns.
-    let lodDraws=0,lodTriangles=0,lodSkirtTriangles=0,lodVegetationTriangles=0;
+    let lodDraws=0,lodTriangles=0,lodSkirtTriangles=0,lodVegetationTriangles=0,lodFarTrees=0;
     const vegVisible=[];
     if(lodRadius && this.lodTiles.size) {
       gl.useProgram(this.lodProg);
@@ -940,17 +954,20 @@ export class Renderer {
             gl.enable(gl.CULL_FACE);
           }
         }
-        if(lodVegetation&&t.vegCount)vegVisible.push([t,lodMask(runs)]);
+        if(lodVegetation&&t.vegCount)vegVisible.push([t,lodMask(runs),lodAdaptive?lodTreeTier(t.tx,t.tz,cx,cz,nearRadius):0]);
       }
       if(vegVisible.length){
         gl.useProgram(this.lodVegProg);
         const v=this.lodVegLoc;
         gl.uniformMatrix4fv(v.uViewProj,false,viewProj);gl.uniform3f(v.uCam,...localEye);
         gl.uniform3f(v.uFogColor,...fogColor);gl.uniform1f(v.uFogNear,common.fogNear);gl.uniform1f(v.uFogFar,common.fogFar);
-        for(const [t,mask] of vegVisible){
+        for(const [t,mask,tier] of vegVisible){
           gl.uniform3f(v.uOffset,t.tx*64-originX,0,t.tz*64-originZ);gl.uniform1ui(v.uChunkMask,mask);
-          gl.bindVertexArray(t.vegVao);gl.drawArraysInstanced(gl.TRIANGLES,0,36,t.vegCount);
-          lodDraws++;lodVegetationTriangles+=12*t.vegCount;
+          gl.uniform1i(v.uTreeTier,tier);
+          const vertexCount=tier?36:108;
+          gl.bindVertexArray(t.vegVao);gl.drawArraysInstanced(gl.TRIANGLES,0,vertexCount,t.vegCount);
+          lodDraws++;lodVegetationTriangles+=vertexCount/3*t.vegCount;
+          if(tier)lodFarTrees+=t.vegCount;
         }
       }
     }
@@ -1016,10 +1033,10 @@ export class Renderer {
     gl.enable(gl.CULL_FACE);
     gl.bindVertexArray(null);
     const info = { visible: visible.length, total: this.chunks.size,
-      drawCalls: drawCalls + lodDraws + 1, submittedQuads, lodDraws, lodTriangles, lodSkirtTriangles, lodVegetationTriangles, cpuSubmitMs: performance.now() - submitStart };
+      drawCalls: drawCalls + lodDraws + 1, submittedQuads, lodDraws, lodTriangles, lodSkirtTriangles, lodVegetationTriangles, lodFarTrees, cpuSubmitMs: performance.now() - submitStart };
     this._lastDraw = {
       x: camera.x, y: camera.y, z: camera.z, yaw: camera.yaw, pitch: camera.pitch,
-      fov, far, fog: fogOn, max: maxChunks, sectionCull, lodRadius,nearRadius,nearFar,lodVersion:this.lodVersion,lodVegetation,lodSkirts,
+      fov, far, fog: fogOn, max: maxChunks, sectionCull, lodRadius,nearRadius,nearFar,lodVersion:this.lodVersion,lodVegetation,lodSkirts,lodAdaptive,
       fc0: fogColor[0], fc1: fogColor[1], fc2: fogColor[2],
       w: width, h: height, res: this.resScale,
       vis: this._visVersion, atlas: this._atlasVersion,
