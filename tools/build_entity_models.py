@@ -7,22 +7,25 @@ try:
 except ImportError:
     from build_biome_colors import read_json
 
-def build(pack,requested):
+def build(pack,requested,client_paths=None,geometry_paths=None):
     pack=Path(pack).resolve()
     wanted=set(requested)
     if not wanted or len(wanted)>64:raise ValueError("select 1..64 entities")
     entities={};geometries={}
+    client_paths=client_paths or {};geometry_paths=geometry_paths or {}
+    def selected(mapping,name,path):
+        return name not in mapping or (pack/mapping[name]).resolve()==path.resolve()
     for p in sorted((pack/"entity").rglob("*.json")):
         d=read_json(p).get("minecraft:client_entity",{}).get("description",{})
-        if d.get("identifier") in wanted:
-            if d["identifier"] in entities:raise ValueError("duplicate entity definition")
+        if d.get("identifier") in wanted and selected(client_paths,d["identifier"],p):
+            if d["identifier"] in entities:raise ValueError("duplicate entity definition "+d["identifier"]+"; choose --client ID=PATH")
             entities[d["identifier"]]=d
     needed={d.get("geometry",{}).get("default") for d in entities.values()}
     for p in sorted((pack/"models").rglob("*.json")):
         for g in read_json(p).get("minecraft:geometry",[]):
             name=g.get("description",{}).get("identifier")
-            if name in needed:
-                if name in geometries:raise ValueError("duplicate default geometry "+name)
+            if name in needed and selected(geometry_paths,name,p):
+                if name in geometries:raise ValueError("duplicate default geometry "+name+"; choose --geometry ID=PATH")
                 geometries[name]=g
     models=[];skipped=[]
     for name in sorted(wanted):
@@ -47,7 +50,9 @@ def build(pack,requested):
 def main():
     p=argparse.ArgumentParser();p.add_argument("--pack",type=Path,required=True)
     p.add_argument("--entity",action="append",required=True);p.add_argument("--out",type=Path,default=Path("web/assets/entity-models.json"))
-    a=p.parse_args();data,skipped=build(a.pack,a.entity)
+    p.add_argument('--client',action='append',default=[],help='entity ID=relative client file')
+    p.add_argument('--geometry',action='append',default=[],help='geometry ID=relative model file')
+    a=p.parse_args();data,skipped=build(a.pack,a.entity,dict(x.split('=',1) for x in a.client),dict(x.split('=',1) for x in a.geometry))
     if not data["models"]:raise SystemExit(json.dumps({"models":0,"skipped":skipped}))
     a.out.parent.mkdir(parents=True,exist_ok=True);a.out.write_text(json.dumps(data,separators=(",",":"))+"\n")
     print(json.dumps({"models":[{"id":m["id"],"geometry":m["geometry"]["description"]["identifier"]} for m in data["models"]],"skipped":skipped},indent=2))

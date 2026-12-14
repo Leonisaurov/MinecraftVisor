@@ -15,14 +15,20 @@ with sync_playwright() as pw:
         p=out/("entity-"+name+".png");p.write_bytes(base64.b64decode(page.evaluate("__visor.capture()").split(",",1)[1]))
         return Image.open(p).convert("RGB"),page.evaluate("__visor.stats()")
     on,stats=snap("on")
+    # Fourth actor is behind the wall. Removing just that actor must leave the
+    # image identical: this validates GPU depth, not a label visibility heuristic.
+    page.evaluate("""() => {window.__savedActors=__visor.state.entities;__visor.state.entities=__savedActors.slice(0,3);}""")
+    visible_only,_=snap("visible-only")
+    page.evaluate("__visor.state.entities=window.__savedActors")
+    occlusion=sum(p!=(0,0,0) for p in ImageChops.difference(on,visible_only).getdata())
     page.evaluate("""() => {const e=document.getElementById('show-entities');e.checked=false;e.dispatchEvent(new Event('change'));}""")
     off,_=snap("off")
     page.evaluate("""() => {const e=document.getElementById('show-entities');e.checked=true;e.dispatchEvent(new Event('change'));}""")
     restored,_=snap("restored")
     delta=sum(p!=(0,0,0) for p in ImageChops.difference(on,off).getdata())
     restore=sum(p!=(0,0,0) for p in ImageChops.difference(on,restored).getdata())
-    report={"stats":stats,"changed_pixels":delta,"restored_pixel_difference":restore,"errors":errors,"source":"Mojang/bedrock-samples@8f675ac1018d3c170a8cc1027421275c7867ad2b","fixture":"synthetic actors, original geometry and texture"}
+    report={"stats":stats,"changed_pixels":delta,"occluded_actor_pixel_difference":occlusion,"restored_pixel_difference":restore,"errors":errors,"source":"Mojang/bedrock-samples@8f675ac1018d3c170a8cc1027421275c7867ad2b","fixture":"synthetic actors, original geometry and texture"}
     (out/"entity.json").write_text(json.dumps(report,indent=2))
     assert stats["entityModels"]["models"]==1 and stats["render"]["entityDraws"]==4 and stats["render"]["entityTriangles"]==4*8*12
-    assert delta>500 and restore==0 and not errors,report
+    assert delta>500 and occlusion==0 and restore==0 and not errors,report
     browser.close()

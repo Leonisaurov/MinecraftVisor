@@ -15,3 +15,10 @@ class TestEntityImport(unittest.TestCase):
             self.assertEqual(result["models"][0]["geometry"],g)
             self.assertTrue(result["models"][0]["texture"].startswith("data:image/png;base64,"))
             self.assertEqual(len(skipped),1)
+
+            (p/"entity/alternate.json").write_text((p/"entity/test.json").read_text())
+            with self.assertRaisesRegex(ValueError,"duplicate entity"):
+                build(p,["test:a"])
+            selected,skipped=build(p,["test:a"],{"test:a":"entity/test.json"})
+            self.assertEqual(len(selected["models"]),1)
+            self.assertFalse(skipped)
