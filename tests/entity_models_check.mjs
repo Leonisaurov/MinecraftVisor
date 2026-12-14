@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import {buildEntityMesh,rotateAround,actorYaw,eligibleEntity,poseEntityMesh} from '../web/entity_models.js';
+import {buildEntityMesh,rotateAround,actorYaw,eligibleEntity,poseEntityMesh,bonePalette,rigVertexData,rigBoxes,paletteRadius} from '../web/entity_models.js';
 import {compileRotationClip} from '../web/entity_pose.js';
 const near=(a,b)=>assert.ok(Math.abs(a-b)<1e-6,`${a} != ${b}`);
 const geom={description:{texture_width:32,texture_height:32},bones:[
@@ -51,3 +51,15 @@ assert.throws(()=>compileRotationClip({bones:{child:{scale:-1}}},['child']));
 assert.throws(()=>compileRotationClip({bones:{child:{scale:99}}},['child']));
 assert.throws(()=>compileRotationClip({bones:{child:{scale:['query.foo',1,1]}}},['child']));
 console.log('OK TRS: scalar scale, numeric keyframes, parent rotation, UV preservation and bounded values');
+
+const rows=bonePalette(rig.rig,sample),data=rigVertexData(rig.rig);
+assert.equal(rows.byteLength,2*48);
+for(let i=0;i<rig.rig.indices.length;i++){
+  const [x,y,z,b]=data.subarray(i*4,i*4+4);
+  for(let j=0;j<3;j++){
+    const k=b*12+j*4;
+    near(rows[k]*x+rows[k+1]*y+rows[k+2]*z+rows[k+3],out[i*6+j]);
+  }
+}
+assert.ok(paletteRadius(rigBoxes(rig.rig),rows)>=Math.max(...Array.from({length:out.length/6},(_,i)=>Math.hypot(...out.subarray(i*6,i*6+3)))));
+console.log('OK GPU palette: affine rows, source vertex packing and conservative bounds');

@@ -1,4 +1,4 @@
-import { actorYaw, eligibleEntity, packActorInstance, poseEntityMesh, ENTITY_INSTANCE_FLOATS, MAX_ENTITY_INSTANCES } from './entity_models.js';
+import { actorYaw, eligibleEntity, packActorInstance, poseEntityMesh, bonePalette, rigVertexData, rigBoxes, paletteRadius, ENTITY_INSTANCE_FLOATS, MAX_ENTITY_INSTANCES } from './entity_models.js';
 import { AtlasAnimator } from './atlas_animation.js';
 import { buildLodMesh, lodRuns, lodIndices, lodSkirtRuns, lodMask, lodCube, buildLodVegetation, lodTreeTier, TREE_STRIDE, worldLodRuns } from './lod.js';
 // Renderer WebGL2: mallas de chunks, cielo degradado, niebla y cámara.
@@ -196,6 +196,7 @@ void main() {
 }`;
 
 const ENTITY_VS=`#version 300 es
+precision highp int;
 layout(location=0) in vec3 aPosition;
 layout(location=1) in vec2 aUV;
 layout(location=2) in float aShade;
@@ -203,12 +204,20 @@ uniform mat4 uViewProj;
 layout(location=3) in vec3 aOffset;
 layout(location=4) in vec2 aYaw;
 layout(location=5) in float aScale;
+layout(location=6) in vec4 aRig;
+uniform bool uRigged;
+uniform vec4 uBoneRows[192];
 uniform vec3 uCam;
 out vec2 vUV;
 out float vShade;
 out float vDist;
 void main(){
-  vec3 q=aPosition*aScale;
+  vec3 position=aPosition;
+  if(uRigged){
+    int row=int(aRig.w)*3;vec4 p=vec4(aRig.xyz,1.0);
+    position=vec3(dot(uBoneRows[row],p),dot(uBoneRows[row+1],p),dot(uBoneRows[row+2],p));
+  }
+  vec3 q=position*aScale;
   vec3 p=vec3(aYaw.x*q.x+aYaw.y*q.z,q.y,-aYaw.y*q.x+aYaw.x*q.z)+aOffset;
   gl_Position=uViewProj*vec4(p,1.0);vUV=aUV;vShade=aShade;vDist=length(p-uCam);
 }`;
@@ -635,11 +644,12 @@ export class Renderer {
     const gl=this.gl;
     if(!this.entityProg){
       this.entityProg=program(gl,ENTITY_VS,ENTITY_FS);
-      this.entityLoc=Object.fromEntries(['uViewProj','uCam','uTexture','uFogColor','uFogNear','uFogFar']
+      this.entityLoc=Object.fromEntries(['uViewProj','uCam','uTexture','uFogColor','uFogNear','uFogFar','uRigged']
         .map(k=>[k,gl.getUniformLocation(this.entityProg,k)]));
+      this.entityLoc.uBoneRows=gl.getUniformLocation(this.entityProg,'uBoneRows[0]');
     }
     const old=this.entityModels.get(id);
-    if(old){gl.deleteVertexArray(old.vao);gl.deleteBuffer(old.vbo);gl.deleteTexture(old.tex);}
+    if(old){gl.deleteVertexArray(old.vao);gl.deleteBuffer(old.vbo);if(old.rigVbo)gl.deleteBuffer(old.rigVbo);gl.deleteTexture(old.tex);}
     const vao=gl.createVertexArray(),vbo=gl.createBuffer(),tex=gl.createTexture();
     const animated=!!(clip&&mesh.rig);
     gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,vbo);gl.bufferData(gl.ARRAY_BUFFER,mesh.vertices,animated?gl.DYNAMIC_DRAW:gl.STATIC_DRAW);
@@ -653,6 +663,12 @@ export class Renderer {
     for(const [index,size,offset] of [[3,3,0],[4,2,12],[5,1,20]]){
       gl.enableVertexAttribArray(index);gl.vertexAttribPointer(index,size,gl.FLOAT,false,24,offset);gl.vertexAttribDivisor(index,1);
     }
+    let rigVbo=null,rigBytes=0,boxes=null;
+    if(animated){
+      const data=rigVertexData(mesh.rig);rigBytes=data.byteLength;boxes=rigBoxes(mesh.rig);
+      rigVbo=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,rigVbo);gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(6);gl.vertexAttribPointer(6,4,gl.FLOAT,false,16,0);
+    }
     gl.bindVertexArray(null);
     gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,tex);
     gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,image);
@@ -660,30 +676,44 @@ export class Renderer {
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
     gl.bindTexture(gl.TEXTURE_2D,this.atlasTex);
-    this.entityModels.set(id,{vao,vbo,tex,count:mesh.vertices.length/6,singleCount:mesh.singleCount??mesh.vertices.length/6,twoSidedCount:mesh.twoSidedCount||0,bytes:mesh.vertices.byteLength+image.width*image.height*4,radius:animated?Math.max(mesh.radius,mesh.rig.radius):mesh.radius,clip:animated?clip:null,mesh:animated?mesh:null,pose:animated?mesh.vertices.slice():null,phase:null});
+    this.entityModels.set(id,{vao,vbo,tex,count:mesh.vertices.length/6,singleCount:mesh.singleCount??mesh.vertices.length/6,twoSidedCount:mesh.twoSidedCount||0,bytes:mesh.vertices.byteLength+image.width*image.height*4+rigBytes,rigVbo,rigBytes,boxes,radius:mesh.radius,clip:animated?clip:null,mesh:animated?mesh:null,pose:animated?mesh.vertices.slice():null,phase:null,palette:null,cpuDirty:false,gpuPose:false});
     this.entityVersion++;
   }
-  updateEntityPreview(value){
-    // Explicit preview only. A missing value restores the exact bind mesh.
+  updateEntityPreview(value,gpu=true){
     const phase=Number.isFinite(value)?Math.floor(Math.max(0,Math.min(value,1e6))*20+1e-7)/20:null;
-    let updates=0;
+    let updates=0,uploadBytes=0;
     for(const m of this.entityModels.values()){
-      if(!m.clip||m.phase===phase)continue;
-      let vertices=m.mesh.vertices;
-      try{if(phase!==null)vertices=poseEntityMesh(m.mesh,m.clip.sample(phase),m.pose);}
-      catch(e){console.warn('Preview disabled for unsupported pose:',String(e));m.clip=null;}
-      // Bounds follow the actual pose, including inherited translation/scale.
-      let radius=0;for(let i=0;i<vertices.length;i+=6)radius=Math.max(radius,Math.hypot(vertices[i],vertices[i+1],vertices[i+2]));
-      m.radius=radius;
-      this.gl.bindBuffer(this.gl.ARRAY_BUFFER,m.vbo);this.gl.bufferSubData(this.gl.ARRAY_BUFFER,0,vertices);
-      m.phase=m.clip?phase:null;updates++;
+      const gpuPose=phase!==null&&gpu;
+      if(!m.clip||(m.phase===phase&&m.gpuPose===gpuPose))continue;
+      let vertices=null,palette=null,radius=m.mesh.radius;
+      try{
+        if(phase!==null){
+          const sample=m.clip.sample(phase);
+          if(gpuPose){
+            palette=bonePalette(m.mesh.rig,sample);radius=paletteRadius(m.boxes,palette);
+          }else{
+            vertices=poseEntityMesh(m.mesh,sample,m.pose);radius=0;
+            for(let i=0;i<vertices.length;i+=6)radius=Math.max(radius,Math.hypot(vertices[i],vertices[i+1],vertices[i+2]));
+          }
+        }
+      }catch(e){
+        console.warn('Preview disabled for unsupported pose:',String(e));m.clip=null;
+        vertices=null;palette=null;radius=m.mesh.radius;
+      }
+      if(!vertices&&m.cpuDirty)vertices=m.mesh.vertices;
+      if(vertices){
+        this.gl.bindBuffer(this.gl.ARRAY_BUFFER,m.vbo);this.gl.bufferSubData(this.gl.ARRAY_BUFFER,0,vertices);
+        uploadBytes+=vertices.byteLength;
+      }
+      m.cpuDirty=!!(vertices&&vertices!==m.mesh.vertices);m.palette=palette;m.radius=radius;
+      m.phase=m.clip?phase:null;m.gpuPose=!!palette;updates++;
     }
     if(updates)this.entityVersion++;
-    return updates;
+    return uploadBytes;
   }
   entityModelFor(e){return eligibleEntity(e)?this.entityModels.get(e.id)||null:null;}
   entityModelStats(){
-    return {models:this.entityModels.size,bytes:[...this.entityModels.values()].reduce((n,m)=>n+m.bytes,0),instanceBufferBytes:this.entityInstanceVbo?this.entityInstanceData.byteLength:0,animatedModels:[...this.entityModels.values()].filter(m=>m.clip).length,previewModels:[...this.entityModels.values()].filter(m=>m.phase!==null).length};
+    return {models:this.entityModels.size,bytes:[...this.entityModels.values()].reduce((n,m)=>n+m.bytes,0),instanceBufferBytes:this.entityInstanceVbo?this.entityInstanceData.byteLength:0,rigBufferBytes:[...this.entityModels.values()].reduce((n,m)=>n+m.rigBytes,0),animatedModels:[...this.entityModels.values()].filter(m=>m.clip).length,previewModels:[...this.entityModels.values()].filter(m=>m.phase!==null).length};
   }
   drawEntityModels(entities,camera,common,originX,originZ,fwd,twoSided=true,instanced=true){
     const gl=this.gl;
@@ -702,7 +732,7 @@ export class Renderer {
     gl.uniformMatrix4fv(u.uViewProj,false,common.viewProj);gl.uniform3f(u.uCam,...common.eye);
     gl.uniform3f(u.uFogColor,...common.fogColor);gl.uniform1f(u.uFogNear,common.fogNear);gl.uniform1f(u.uFogFar,common.fogFar);
     gl.uniform1i(u.uTexture,0);
-    let draws=0,triangles=0,count=0,uploadBytes=0;
+    let draws=0,triangles=0,count=0,uploadBytes=0,poseBytes=0;
     const selected=candidates.slice(0,MAX_ENTITY_INSTANCES),groups=new Map();
     for(const item of selected){
       // Preserve the nearest-128 selection before grouping; the alpha-test
@@ -716,6 +746,8 @@ export class Renderer {
       gl.bindBuffer(gl.ARRAY_BUFFER,this.entityInstanceVbo);gl.bufferSubData(gl.ARRAY_BUFFER,0,packed);
       uploadBytes+=packed.byteLength;
       gl.bindTexture(gl.TEXTURE_2D,m.tex);gl.bindVertexArray(m.vao);
+      gl.uniform1i(u.uRigged,m.palette?1:0);
+      if(m.palette){gl.uniform4fv(u.uBoneRows,m.palette);poseBytes+=m.palette.byteLength;}
       const submit=(start,n)=>{gl.drawArraysInstanced(gl.TRIANGLES,start,n,items.length);draws++;};
       if(!twoSided||!m.twoSidedCount)submit(0,m.count);
       else{
@@ -727,7 +759,7 @@ export class Renderer {
     if(instanced)for(const [m,items] of groups)draw(m,items);
     else for(const item of selected)draw(item.m,[item]);
     gl.bindTexture(gl.TEXTURE_2D,this.atlasTex);
-    return {draws,triangles,count,uploadBytes,groups:groups.size};
+    return {draws,triangles,count,uploadBytes,poseBytes,groups:groups.size};
   }
 
   setLodTile(tile, colors) {
@@ -911,7 +943,7 @@ export class Renderer {
 
   render(camera, opts = {}) {
     const gl = this.gl;
-    this.updateEntityPreview(opts.entities?.length?opts.entityPreview:null);
+    const poseUpdateBytes=this.updateEntityPreview(opts.entities?.length?opts.entityPreview:null,opts.entityGpuPose!==false);
     const { width, height } = this.resize();
     const fogColor = opts.fogColor || [0.62, 0.78, 0.95];
     const far = opts.far || 256;
@@ -1215,7 +1247,7 @@ export class Renderer {
     gl.enable(gl.CULL_FACE);
     gl.bindVertexArray(null);
     const info = { visible: visible.length, total: this.chunks.size,
-      drawCalls: drawCalls + lodDraws + entityInfo.draws + 1, entityDraws:entityInfo.draws, entityCount:entityInfo.count, entityInstanceUploadBytes:entityInfo.uploadBytes||0, entityGroups:entityInfo.groups||0, entityTriangles:entityInfo.triangles, submittedQuads, lodDraws, lodTriangles, lodSkirtTriangles, lodVegetationTriangles, lodFarTrees, lodWorldSideTriangles, cpuSubmitMs: performance.now() - submitStart };
+      drawCalls: drawCalls + lodDraws + entityInfo.draws + 1, entityDraws:entityInfo.draws, entityCount:entityInfo.count, entityInstanceUploadBytes:entityInfo.uploadBytes||0, entityPoseUploadBytes:poseUpdateBytes+(entityInfo.poseBytes||0), entityGroups:entityInfo.groups||0, entityTriangles:entityInfo.triangles, submittedQuads, lodDraws, lodTriangles, lodSkirtTriangles, lodVegetationTriangles, lodFarTrees, lodWorldSideTriangles, cpuSubmitMs: performance.now() - submitStart };
     this._lastDraw = {
       x: camera.x, y: camera.y, z: camera.z, yaw: camera.yaw, pitch: camera.pitch,
       fov, far, fog: fogOn, max: maxChunks, sectionCull, lodRadius,nearRadius,nearFar,lodVersion:this.lodVersion,lodVegetation,lodSkirts,lodAdaptive,lodWorldSides,

@@ -108,10 +108,9 @@ export function packActorInstance(out,index,e,originX,originZ,scale){
 
 // Rigid skeletal deformation in model space. Build affine transforms once per
 // bone, then update only positions; UV and shade remain unchanged.
-export function poseEntityMesh(mesh,channels,out){
-  const rig=mesh.rig;
-  if(!rig||out.length!==mesh.vertices.length)throw Error('invalid entity rig');
-  const transforms=rig.bones.map(b=>{
+export function boneTransforms(rig,channels){
+  if(!rig||rig.bones.length>64)throw Error('invalid entity rig');
+  return rig.bones.map(b=>{
     function point(p){
       for(const i of b.chain){
         const parent=rig.bones[i],row=Object.hasOwn(channels,parent.name)?channels[parent.name]:null;
@@ -128,6 +127,11 @@ export function poseEntityMesh(mesh,channels,out){
     const o=point(zero),x=point([1,0,0]),y=point([0,1,0]),z=point([0,0,1]);
     return [o,x.map((v,i)=>v-o[i]),y.map((v,i)=>v-o[i]),z.map((v,i)=>v-o[i])];
   });
+}
+export function poseEntityMesh(mesh,channels,out){
+  const rig=mesh.rig;
+  if(!rig||out.length!==mesh.vertices.length)throw Error('invalid entity rig');
+  const transforms=boneTransforms(rig,channels);
   for(let i=0;i<rig.indices.length;i++){
     const [o,x,y,z]=transforms[rig.indices[i]],j=i*3,k=i*6;
     const a=rig.positions[j],b=rig.positions[j+1],c=rig.positions[j+2];
@@ -138,4 +142,44 @@ export function poseEntityMesh(mesh,channels,out){
     }
   }
   return out;
+}
+
+// Three affine rows (48 bytes/bone); all positions are still in model pixels.
+export function bonePalette(rig,channels){
+  const transforms=boneTransforms(rig,channels),out=new Float32Array(transforms.length*12);
+  transforms.forEach(([o,x,y,z],i)=>{
+    for(let j=0;j<3;j++)out.set([x[j],y[j],z[j],o[j]],i*12+j*4);
+  });
+  if(!out.every(Number.isFinite))throw Error('invalid bone palette');
+  return out;
+}
+export function rigVertexData(rig){
+  const out=new Float32Array(rig.indices.length*4);
+  for(let i=0;i<rig.indices.length;i++)out.set([rig.positions[3*i],rig.positions[3*i+1],rig.positions[3*i+2],rig.indices[i]],i*4);
+  return out;
+}
+export function rigBoxes(rig){
+  const boxes=Array.from({length:rig.bones.length},()=>null);
+  for(let i=0;i<rig.indices.length;i++){
+    const p=rig.positions.subarray(3*i,3*i+3),id=rig.indices[i];
+    const b=boxes[id]??(boxes[id]=[Array.from(p),Array.from(p)]);
+    for(let j=0;j<3;j++){b[0][j]=Math.min(b[0][j],p[j]);b[1][j]=Math.max(b[1][j],p[j]);}
+  }
+  return boxes;
+}
+export function paletteRadius(boxes,rows){
+  let radius=0;
+  for(let i=0;i<boxes.length;i++){
+    const b=boxes[i];if(!b)continue;
+    for(let k=0;k<8;k++){
+      const x=b[k&1][0],y=b[(k>>1)&1][1],z=b[(k>>2)&1][2],p=[];
+      for(let j=0;j<3;j++){
+        const o=i*12+j*4,v=rows[o]*x+rows[o+1]*y+rows[o+2]*z+rows[o+3];
+        if(!Number.isFinite(v)||Math.abs(v)>1e5)throw Error('posed vertex outside supported range');
+        p.push(v);
+      }
+      radius=Math.max(radius,Math.hypot(...p));
+    }
+  }
+  return radius+1e-4;
 }
