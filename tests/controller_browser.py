@@ -16,6 +16,8 @@ with sync_playwright() as pw:
         p=out/("controller-"+name+".png");p.write_bytes(base64.b64decode(page.evaluate("__visor.capture()").split(",",1)[1]))
         return Image.open(p).convert("RGB")
     static=snap("static")
+    page.click("#btn-settings")
+    page.wait_for_selector("#settings-panel:not(.hidden)")
     page.check("#entity-preview")
     page.wait_for_function("__visor.stats().entityModels.controllerStates['minecraft:bat']==='flying' && __visor.stats().entityModels.previewModels===1")
     fly=snap("flying")

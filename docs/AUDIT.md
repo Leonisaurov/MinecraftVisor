@@ -103,3 +103,5 @@ Parser de expresiones sin eval, límites de longitud/tokens/profundidad y funcio
 
 ## Controlador original de murciélago
 Importación explícita del controller.animation.bat.move y sus alias flying/resting declarados en client_entity. Máquina de estados acotada a 64 estados y una transición por actualización, prioridad declarada, reloj local reiniciado al entrar, condiciones/ponderaciones de clips acotadas, sin scripts ni controladores recursivos. Consulta is_resting introducida por control de preview (no inferida de NBT), target_x/y_rotation cero. Pruebas de validación, prioridad, ciclo de estados, reinicio y render WebGL2 de vuelo/reposo/vuelo. No se implementa blend_transition, on_entry/on_exit ni lógica completa de controladores Bedrock.
+
+CI 49294538423: unit, browser y world aprobados; test de interfaz del controlador falló por no abrir el panel de ajustes (checkbox oculto). Se corrige la secuencia de interacción y se conserva la comprobación de los tres estados y la restauración exacta.
