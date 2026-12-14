@@ -1,6 +1,7 @@
 // MinecraftVisor · aplicación web
 import { Renderer } from './renderer.js';
-import { loadTextureAssets, atlasMeta } from './textures.js';
+import { LodStream, atlasColors } from './lod.js';
+import { loadTextureAssets, atlasMeta, appearance } from './textures.js';
 import { PITCH_MAX, lookDelta, moveAxes, moveVector, moveSpeed, integrateMotion } from './camera.js';
 
 const $ = (id) => document.getElementById(id);
@@ -15,6 +16,8 @@ const state = {
   speed: 2,
   sprintMult: 3,
   radius: 6,
+  lodRadius: 0,
+  lod: null,
   maxChunks: 220,
   keys: new Set(),
   chunks: new Map(), // key -> {cx,cz,dim,empty?}
@@ -99,7 +102,7 @@ function chunkKey(dim, cx, cz) { return dim + ':' + cx + ',' + cz; }
 // Tope de mallas dibujadas según la distancia pedida: con 220 fijo, subir el
 // radio a 12 no dibujaba más de lo que ya cabía en radio 6.
 function maxChunksForRadius(radius) {
-  return Math.min(520, 80 + radius * radius * 4);
+  return Math.max((2*radius+1)**2, Math.min(520,80+radius*radius*4));
 }
 
 function dimensionName(dim) {
@@ -133,6 +136,8 @@ async function initRenderer() {
   });
   state.renderer = new Renderer(glCanvas, null);
   state.renderer.setAtlas(state.atlasImage, atlasMeta());
+  const colors=atlasColors(state.atlasImage,atlasMeta(),appearance);
+  state.lod=new LodStream(state.renderer,colors);
   state.resScale = state.renderer.resScale;
 }
 
@@ -271,6 +276,7 @@ async function startViewer(status) {
   select.onchange = () => switchDimension(Number(select.value));
 
   state.status = status;
+  $('lod-distance').disabled=!status.lod;
   resetCamera();
 
   resetChunks();
@@ -303,6 +309,7 @@ function resetChunks() {
   state.queued.clear();
   state.inflight = 0;
   state.uploadQueue.length = 0;
+  state.lod?.reset();
   if (state.renderer) state.renderer.clear();
   for (const worker of state.workers) worker.postMessage({ type: 'clear', gen: state.gen });
   state.lastCx = null;
@@ -563,9 +570,11 @@ function fetchChunk(cx, cz, key, gen) {
 
 // ---------------------------------------------------------------- bucle
 function renderOpts(force = false) {
-  const far = state.radius * 16 + 40;
+  const nearFar = state.radius * 16 + 40;
+  const lodRadius=state.status?.lod&&state.dim===0&&state.lodRadius>state.radius?state.lodRadius:0;
+  const far = lodRadius ? lodRadius*16+40 : nearFar;
   const fogColor = [0.62, 0.78, 0.95];
-  return { fov: state.fov, far, fogColor, fog: state.fog, maxChunks: state.maxChunks, force };
+  return { fov: state.fov, far, nearFar, lodRadius, nearRadius:state.radius, fogColor, fog: state.fog, maxChunks: state.maxChunks, force };
 }
 
 // Captura en el mismo tick que el render: no hace falta preserveDrawingBuffer.
@@ -595,6 +604,9 @@ function loop(t) {
   moveCamera(dt);
   ensureChunks();
   processUploads();
+  const lodOpts=renderOpts();
+  state.lod?.update(Math.floor(state.cam.x/16),Math.floor(state.cam.z/16),
+    state.radius,lodOpts.lodRadius,state.pending.size===0);
 
   const info = state.renderer.render(state.cam, renderOpts());
   // el renderer reutiliza el frame anterior si nada cambió; se recuerda
@@ -619,7 +631,7 @@ function saveSettings() {
       sens: state.sens, speed: state.speed, radius: state.radius,
       sprintMult: state.sprintMult,
       invertY: state.invertY, showEntities: state.showEntities,
-      fog: state.fog, smooth: state.smooth,
+      fog: state.fog, smooth: state.smooth, lodRadius:state.lodRadius,
     }));
   } catch { /* almacenamiento no disponible (modo privado) */ }
 }
@@ -637,6 +649,7 @@ function loadSettings() {
     state.maxChunks = maxChunksForRadius(state.radius);
     if (typeof s.invertY === 'boolean') state.invertY = s.invertY;
     if (typeof s.showEntities === 'boolean') state.showEntities = s.showEntities;
+    if ([0,16,24,32].includes(s.lodRadius)) state.lodRadius=s.lodRadius;
     if (typeof s.fog === 'boolean') state.fog = s.fog;
     if (typeof s.smooth === 'boolean') state.smooth = s.smooth;
   } catch { /* json inválido: se usan los valores por defecto */ }
@@ -757,7 +770,7 @@ function updateHud(info, dt) {
   const layerWarning = unsupported ? ` · capas no representadas: ${unsupported}` : '';
   $('stats').textContent =
     `${state.fps} fps · vel ${state.speed} · chunk ${chunk} · ` +
-    `${info.visible}/${info.total} mallas · ${state.entities.length} ent.${res}${layerWarning}`;
+    `${info.visible}/${info.total} mallas · ${state.entities.length} ent.${res}${layerWarning}${info.lodTriangles?' · LOD aproximado '+info.lodTriangles+' tris':''}`;
 }
 
 function drawEntities() {
@@ -936,6 +949,7 @@ function setSensitivity(value) {
 }
 
 function syncSettingsUI() {
+  $('lod-distance').value=String(state.lodRadius);
   $('render-distance').value = String(state.radius);
   $('render-distance-val').textContent = String(state.radius);
   $('move-speed').value = String(state.speed);
@@ -955,6 +969,7 @@ function resetSettings() {
   state.speed = 2;
   state.sprintMult = 3;
   state.radius = 6;
+  state.lodRadius=0;
   state.invertY = false;
   state.smooth = true;
   state.showEntities = true;
@@ -1150,6 +1165,9 @@ function bindViewerUI() {
     saveSettings();
   }, { passive: false });
 
+  $('lod-distance').addEventListener('change',e=>{
+    state.lodRadius=Number(e.target.value);saveSettings();
+  });
   $('render-distance').addEventListener('input', (e) => {
     state.radius = Number(e.target.value);
     state.maxChunks = maxChunksForRadius(state.radius);
@@ -1284,6 +1302,7 @@ window.__visor = {
       stream: {cancelled:state.streamCancelled,remeshed:state.streamRemeshed,remeshGenerated:state.streamRemeshGenerated,skippedUploads:state.streamSkippedUploads,halos:state.streamHalos,haloWordBytes:state.streamHaloBytes,inflight:state.inflight,uploads:state.uploadQueue.length},
       meshes: state.renderer ? state.renderer.chunks.size : 0,
       mesh: state.renderer ? state.renderer.meshStats() : null,
+      lod: state.lod?.stats() || null,
       render: state.lastInfo,
       unsupportedLayers: [...state.chunks.values()].reduce((n, c) => n + (c.unsupportedLayers || 0), 0),
       entities: state.entities.length,

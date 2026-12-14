@@ -1,3 +1,4 @@
+import { buildLodMesh, lodRuns } from './lod.js';
 // Renderer WebGL2: mallas de chunks, cielo degradado, niebla y cámara.
 
 function perspective(out, fovy, aspect, near, far) {
@@ -132,6 +133,33 @@ const WORLD_FS_CUTOUT = WORLD_FS_COMMON + `  if (tex.a < 0.5) discard;
   outColor = vec4(rgb, tex.a * uAlpha);
 }`;
 
+const LOD_VS = `#version 300 es
+layout(location=0) in vec3 aPosition;
+layout(location=1) in vec3 aRGB;
+uniform mat4 uViewProj;
+uniform vec3 uOffset;
+uniform vec3 uCam;
+out vec3 vRGB;
+out float vDist;
+void main() {
+  vec3 p=aPosition+uOffset;
+  gl_Position=uViewProj*vec4(p,1.0);
+  vRGB=aRGB;
+  vDist=length(p-uCam);
+}`;
+const LOD_FS = `#version 300 es
+precision highp float;
+in vec3 vRGB;
+in float vDist;
+uniform vec3 uFogColor;
+uniform float uFogNear;
+uniform float uFogFar;
+out vec4 outColor;
+void main() {
+  float fog=clamp((vDist-uFogNear)/max(1.0,uFogFar-uFogNear),0.0,1.0);
+  outColor=vec4(mix(vRGB,uFogColor,fog),1.0);
+}`;
+
 const SKY_VS = `#version 300 es
 out vec2 vPos;
 void main() {
@@ -245,6 +273,9 @@ export class Renderer {
     this.prog = program(gl, WORLD_VS, WORLD_FS);
     this.cutoutProg = program(gl, WORLD_VS, WORLD_FS_CUTOUT);
     this.skyProg = program(gl, SKY_VS, SKY_FS);
+    this.lodTiles = new Map();
+    this.lodVersion = 0;
+    this.lodProg = null; // lazily compile only when LOD is enabled
     this.loc = this._worldLocations(this.prog);
     this.cutLoc = this._worldLocations(this.cutoutProg);
     this.skyLoc = {
@@ -495,7 +526,38 @@ export class Renderer {
     this._visVersion++;
   }
 
+  setLodTile(tile, colors) {
+    const gl=this.gl, key=tile.tx+','+tile.tz;
+    const mesh=buildLodMesh(tile,colors);
+    this.removeLodTile(key);
+    if(!this.lodProg) {
+      this.lodProg=program(gl,LOD_VS,LOD_FS);
+      this.lodLoc=Object.fromEntries(['uViewProj','uOffset','uCam','uFogColor','uFogNear','uFogFar']
+        .map(k=>[k,gl.getUniformLocation(this.lodProg,k)]));
+    }
+    const vao=gl.createVertexArray(),vbo=gl.createBuffer();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER,vbo);
+    gl.bufferData(gl.ARRAY_BUFFER,mesh.buffer,gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,16,0);
+    gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.UNSIGNED_BYTE,true,16,12);
+    gl.bindVertexArray(null);
+    this.lodTiles.set(key,{tx:tile.tx,tz:tile.tz,vao,vbo,bytes:mesh.buffer.byteLength,minY:mesh.minY,maxY:mesh.maxY});
+    this.lodVersion++;
+  }
+  removeLodTile(key) {
+    const t=this.lodTiles.get(key);
+    if(!t)return;
+    this.gl.deleteVertexArray(t.vao);this.gl.deleteBuffer(t.vbo);
+    this.lodTiles.delete(key);this.lodVersion++;
+  }
+  clearLod() {for(const key of this.lodTiles.keys())this.removeLodTile(key);}
+  lodStats() {
+    return {tiles:this.lodTiles.size,bytes:[...this.lodTiles.values()].reduce((n,t)=>n+t.bytes,0)};
+  }
+
   clear() {
+    this.clearLod();
     for (const key of [...this.chunks.keys(), ...this.emptyChunks.keys()]) this.removeChunk(key);
   }
 
@@ -604,6 +666,8 @@ export class Renderer {
     const fogColor = opts.fogColor || [0.62, 0.78, 0.95];
     const far = opts.far || 256;
     const fov = opts.fov || 70;
+    const lodRadius=opts.lodRadius||0, nearRadius=opts.nearRadius||0;
+    const nearFar=opts.nearFar||far;
     const fogOn = opts.fog !== false;
     const maxChunks = opts.maxChunks || this.maxChunks || 220;
     const sectionCull = opts.sectionCull !== false;
@@ -615,6 +679,7 @@ export class Renderer {
         last.yaw === camera.yaw && last.pitch === camera.pitch &&
         last.fov === fov && last.far === far && last.fog === fogOn &&
         last.max === maxChunks && last.sectionCull === sectionCull &&
+        last.lodRadius===lodRadius && last.nearRadius===nearRadius && last.nearFar===nearFar && last.lodVersion===this.lodVersion &&
         last.fc0 === fogColor[0] && last.fc1 === fogColor[1] && last.fc2 === fogColor[2] &&
         last.w === width && last.h === height && last.res === this.resScale &&
         last.vis === this._visVersion && last.atlas === this._atlasVersion) {
@@ -660,7 +725,7 @@ export class Renderer {
 
     const visible = this._visible;
     visible.length = 0;
-    const visited = this._visibility(eye, far);
+    const visited = this._visibility(eye, nearFar);
     this._activeVisibility = visited;
     const fx = fwd[0], fy = fwd[1], fz = fwd[2];
     const rx = right[0], rz = right[2];
@@ -775,6 +840,35 @@ export class Renderer {
       }
     }
 
+    // Distant simplified surface, kept outside full-resolution columns.
+    let lodDraws=0,lodTriangles=0;
+    if(lodRadius && this.lodTiles.size) {
+      gl.useProgram(this.lodProg);
+      const u=this.lodLoc, cx=Math.floor(camera.x/16),cz=Math.floor(camera.z/16);
+      gl.uniformMatrix4fv(u.uViewProj,false,viewProj);
+      gl.uniform3f(u.uCam,...localEye);
+      gl.uniform3f(u.uFogColor,...fogColor);
+      gl.uniform1f(u.uFogNear,common.fogNear);gl.uniform1f(u.uFogFar,common.fogFar);
+      // Conservative tile AABB frustum (all sampled heights within min/max).
+      const ax=32*(Math.abs(rx)+Math.abs(rz));
+      for(const t of this.lodTiles.values()) {
+        const x=t.tx*64+32-eye[0],z=t.tz*64+32-eye[2],y=(t.minY+t.maxY)/2-eye[1];
+        const hy=(t.maxY-t.minY)/2;
+        const d=x*fx+y*fy+z*fz, pr=32*(Math.abs(fx)+Math.abs(fz))+hy*Math.abs(fy);
+        const py=32*(Math.abs(ux)+Math.abs(uz))+hy*Math.abs(uy);
+        if(d+pr<.1||d-pr>far||Math.abs(x*rx+z*rz)-ax>(d+pr)*tanX||
+           Math.abs(x*ux+y*uy+z*uz)-py>(d+pr)*tanY)continue;
+        const runs=lodRuns(t.tx,t.tz,cx,cz,nearRadius,lodRadius,(x,z)=>this.grid.has(Renderer.chunkKey(x,z)));
+        if(!runs.length)continue;
+        gl.uniform3f(u.uOffset,t.tx*64-originX,0,t.tz*64-originZ);
+        gl.bindVertexArray(t.vao);
+        for(const [start,count] of runs){
+          gl.drawArrays(gl.TRIANGLES,start,count);
+          lodDraws++;lodTriangles+=count/3;
+        }
+      }
+    }
+
     // cielo al final del pase opaco: con test de profundidad solo rellena los
     // píxeles sin geometría, ahorrando el fill-rate de un pase a pantalla completa
     gl.depthMask(false);
@@ -836,10 +930,10 @@ export class Renderer {
     gl.enable(gl.CULL_FACE);
     gl.bindVertexArray(null);
     const info = { visible: visible.length, total: this.chunks.size,
-      drawCalls: drawCalls + 1, submittedQuads, cpuSubmitMs: performance.now() - submitStart };
+      drawCalls: drawCalls + lodDraws + 1, submittedQuads, lodDraws, lodTriangles, cpuSubmitMs: performance.now() - submitStart };
     this._lastDraw = {
       x: camera.x, y: camera.y, z: camera.z, yaw: camera.yaw, pitch: camera.pitch,
-      fov, far, fog: fogOn, max: maxChunks, sectionCull,
+      fov, far, fog: fogOn, max: maxChunks, sectionCull, lodRadius,nearRadius,nearFar,lodVersion:this.lodVersion,
       fc0: fogColor[0], fc1: fogColor[1], fc2: fogColor[2],
       w: width, h: height, res: this.resScale,
       vis: this._visVersion, atlas: this._atlasVersion,

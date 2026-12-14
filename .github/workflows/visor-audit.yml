@@ -25,6 +25,7 @@ jobs:
           node tests/visibility_check.mjs
           node tests/chunk_binary_check.mjs
           node tests/halo_check.mjs
+          node tests/lod_check.mjs
       - name: Archive exact source revision
         run: git archive --format=zip --output=visor-source.zip HEAD
       - uses: actions/upload-artifact@v4
@@ -141,6 +142,32 @@ jobs:
                   assert stream["cancelled"] > 0 and stream["pending"] == 0 and stream["inflight"] == 0
                   assert stream["maxDistance"] <= 8 and stream["requests"] == stream["chunks"]
                   assert stream["halos"] > 0 and stream["haloWordBytes"] > 0, stream
+                  # Opt-in distant surface; near chunks and their mesh stats stay unchanged.
+                  page.evaluate("__visor.setPose(0,180,0,0,-.38)")
+                  page.wait_for_function("__visor.state.pending.size === 0",timeout=90000)
+                  page.wait_for_timeout(1200)
+                  before=page.evaluate("__visor.stats()")
+                  (out/"lod-off.png").write_bytes(base64.b64decode(page.evaluate("__visor.capture()").split(",",1)[1]))
+                  page.evaluate("""() => {
+                    const el=document.getElementById('lod-distance');
+                    el.value='32';el.dispatchEvent(new Event('change'));
+                  }""")
+                  page.wait_for_function("__visor.stats().lod.tiles > 200 && __visor.stats().lod.pending === 0",timeout=120000)
+                  page.wait_for_function("__visor.stats().render.lodTriangles > 0",timeout=30000)
+                  after=page.evaluate("__visor.stats()")
+                  (out/"lod-on.png").write_bytes(base64.b64decode(page.evaluate("__visor.capture()").split(",",1)[1]))
+                  page.screenshot(path=str(out/"lod-on-ui.png"))
+                  assert after["meshes"] == before["meshes"] and after["mesh"]["vertices"] == before["mesh"]["vertices"], (before,after)
+                  assert after["lod"]["bytes"] < 10*1024*1024 and after["lod"]["errors"]==0
+                  page.evaluate("""() => {
+                    const el=document.getElementById('lod-distance');el.value='0';el.dispatchEvent(new Event('change'));
+                  }""")
+                  page.wait_for_function("__visor.stats().lod.tiles===0 && __visor.stats().render.lodTriangles===0",timeout=30000)
+                  (out/"lod-restored.png").write_bytes(base64.b64decode(page.evaluate("__visor.capture()").split(",",1)[1]))
+                  diff=ImageChops.difference(Image.open(out/"lod-off.png").convert("RGB"),Image.open(out/"lod-restored.png").convert("RGB"))
+                  changed=sum(p!=(0,0,0) for p in diff.getdata())
+                  (out/"lod.json").write_text(json.dumps({"before":before,"after":after,"restored_pixel_difference":changed},indent=2))
+                  assert changed==0, changed
                   assert not errors, errors
               finally:
                   (out / "browser.json").write_text(json.dumps({"results":results,"errors":errors,"backend":"software SwiftShader, not a hardware benchmark"}, indent=2))

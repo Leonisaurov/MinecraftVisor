@@ -191,6 +191,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._json(source.status())
                 return
+            if path == "/api/lod":
+                self._lod(query)
+                return
             if path == "/api/chunk":
                 self._chunk(query)
                 return
@@ -297,6 +300,22 @@ class Handler(BaseHTTPRequestHandler):
             self._error(500, str(exc))
 
     # ------------------------------------------------------------- chunk
+    def _lod(self, query: dict) -> None:
+        source = get_source()
+        if not isinstance(source, SeedSource):
+            self._error(409, "LOD solo disponible para semillas procedurales")
+            return
+        try:
+            tx, tz, dim = (int(query.get(k, ["0"])[0]) for k in ("x", "z", "dim"))
+        except ValueError:
+            self._error(400, "coordenadas LOD inválidas")
+            return
+        if dim != 0 or any(t * 4 < -CHUNK_COORD_LIMIT or t * 4 + 3 > CHUNK_COORD_LIMIT for t in (tx, tz)):
+            self._error(400, "tile LOD fuera de límite")
+            return
+        self._send(200, json_bytes(source.lod_tile(tx, tz)),
+                   "application/json; charset=utf-8", gzip_ok=True, gzip_level=1)
+
     def _chunk(self, query: dict) -> None:
         source = get_source()
         if source is None:

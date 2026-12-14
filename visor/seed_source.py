@@ -113,9 +113,12 @@ class SeedSource:
     # ------------------------------------------------------------ terreno
     def _columns(self, cx: int, cz: int):
         np = self.np
+        return self._column_grid(np.arange(16, dtype=np.float64) + cx * 16,
+                                 np.arange(16, dtype=np.float64) + cz * 16)
+
+    def _column_grid(self, xs, zs):
+        np = self.np
         s = self.seed
-        xs = np.arange(16, dtype=np.float64) + cx * 16
-        zs = np.arange(16, dtype=np.float64) + cz * 16
         X, Z = np.meshgrid(xs, zs, indexing="ij", sparse=True)
         cont = fbm2_np(s, X * 0.0011, Z * 0.0011, 10, 5)
         hills = fbm2_np(s, X * 0.0060, Z * 0.0060, 20, 4)
@@ -146,6 +149,20 @@ class SeedSource:
         ]
         biome = np.select(conditions, choices, default=B["plains"]).astype(np.int32)
         return height, biome
+
+    def lod_tile(self, tx: int, tz: int):
+        """Approximate surface only; exact procedural column function, no voxels."""
+        np = self.np
+        xs = tx * 64 + np.arange(17, dtype=np.float64) * 4
+        zs = tz * 64 + np.arange(17, dtype=np.float64) * 4
+        h, _ = self._column_grid(xs, zs)
+        hc, bc = self._column_grid(xs[:-1] + 2, zs[:-1] + 2)
+        material = np.where(hc < SEA_LEVEL, WATER, np.asarray(TOP)[bc])
+        return {"tx": tx, "tz": tz, "step": 4, "size": 64,
+                "heights": (np.maximum(h, SEA_LEVEL) + 1).ravel().tolist(),
+                "materials": material.ravel().tolist(),
+                "palette": {str(i): NAMES[i] for i in np.unique(material).tolist()},
+                "approximate": True}
 
     # ------------------------------------------------------------ features
     def _features(self, cx: int, cz: int, heights, biomes,
@@ -328,6 +345,7 @@ class SeedSource:
     def status(self) -> Dict[str, Any]:
         return {
             "mode": "seed",
+            "lod": True,
             "world": self.name,
             "path": None,
             "seed": self.display_seed,
