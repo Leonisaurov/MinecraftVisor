@@ -80,6 +80,27 @@ class TestChunkCache(unittest.TestCase):
         self.assertEqual(decode_reference(b), data)
         self.assertEqual(b, self._get("/api/chunk?x=7&z=-9&dim=0&format=bin"))
 
+    def test_lod_http_cache_and_bounds(self):
+        from urllib.error import HTTPError
+        source = server.get_source()
+        calls = []
+        original = source.lod_tile
+        def counted(x,z):
+            calls.append((x,z))
+            return original(x,z)
+        source.lod_tile = counted
+        try:
+            a = self._get("/api/lod?x=-3&z=5")
+            self.assertEqual(a,self._get("/api/lod?x=-3&z=5"))
+            self.assertEqual(calls,[(-3,5)])
+            self.assertTrue(json.loads(a)["approximate"])
+            for path in ("/api/lod?x=foo", "/api/lod?x=999999", "/api/lod?dim=1"):
+                with self.assertRaises(HTTPError) as e:
+                    self._get(path)
+                self.assertEqual(e.exception.code,400)
+        finally:
+            del source.lod_tile
+
     def test_entities_cached_per_dimension(self) -> None:
         source = server.get_source()
         calls = {"n": 0}

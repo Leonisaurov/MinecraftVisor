@@ -1,4 +1,4 @@
-import { buildLodMesh, lodRuns } from './lod.js';
+import { buildLodMesh, lodRuns, lodIndices } from './lod.js';
 // Renderer WebGL2: mallas de chunks, cielo degradado, niebla y cámara.
 
 function perspective(out, fovy, aspect, near, far) {
@@ -275,6 +275,7 @@ export class Renderer {
     this.skyProg = program(gl, SKY_VS, SKY_FS);
     this.lodTiles = new Map();
     this.lodVersion = 0;
+    this.lodEbo=null;
     this.lodProg = null; // lazily compile only when LOD is enabled
     this.loc = this._worldLocations(this.prog);
     this.cutLoc = this._worldLocations(this.cutoutProg);
@@ -541,6 +542,11 @@ export class Renderer {
     gl.bufferData(gl.ARRAY_BUFFER,mesh.buffer,gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,16,0);
     gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.UNSIGNED_BYTE,true,16,12);
+    if(!this.lodEbo){
+      this.lodEbo=gl.createBuffer();
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,this.lodEbo);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,lodIndices(),gl.STATIC_DRAW);
+    }else gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,this.lodEbo);
     gl.bindVertexArray(null);
     this.lodTiles.set(key,{tx:tile.tx,tz:tile.tz,vao,vbo,bytes:mesh.buffer.byteLength,minY:mesh.minY,maxY:mesh.maxY});
     this.lodVersion++;
@@ -551,9 +557,12 @@ export class Renderer {
     this.gl.deleteVertexArray(t.vao);this.gl.deleteBuffer(t.vbo);
     this.lodTiles.delete(key);this.lodVersion++;
   }
-  clearLod() {for(const key of this.lodTiles.keys())this.removeLodTile(key);}
+  clearLod() {
+    for(const key of this.lodTiles.keys())this.removeLodTile(key);
+    if(this.lodEbo){this.gl.deleteBuffer(this.lodEbo);this.lodEbo=null;}
+  }
   lodStats() {
-    return {tiles:this.lodTiles.size,bytes:[...this.lodTiles.values()].reduce((n,t)=>n+t.bytes,0)};
+    return {tiles:this.lodTiles.size,bytes:[...this.lodTiles.values()].reduce((n,t)=>n+t.bytes,0)+(this.lodEbo?3072:0)};
   }
 
   clear() {
@@ -863,7 +872,7 @@ export class Renderer {
         gl.uniform3f(u.uOffset,t.tx*64-originX,0,t.tz*64-originZ);
         gl.bindVertexArray(t.vao);
         for(const [start,count] of runs){
-          gl.drawArrays(gl.TRIANGLES,start,count);
+          gl.drawElements(gl.TRIANGLES,count,gl.UNSIGNED_SHORT,start*2);
           lodDraws++;lodTriangles+=count/3;
         }
       }

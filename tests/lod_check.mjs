@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
-import {buildLodMesh,lodRuns,LodStream,VERTICES_PER_CHUNK} from '../web/lod.js';
+import {buildLodMesh,lodRuns,LodStream,INDICES_PER_CHUNK,lodIndices} from '../web/lod.js';
 const tile=(tx,tz)=>({tx,tz,step:4,size:64,approximate:true,heights:Array.from({length:289},(_,i)=>70+Math.floor(i/17)),materials:Array(256).fill(1),palette:{1:'minecraft:grass_block'}});
 const m=buildLodMesh(tile(0,0),()=>[100,150,60]);
-assert.equal(m.buffer.byteLength,24576);
+assert.equal(m.buffer.byteLength,16384);
+const indices=lodIndices();assert.equal(indices.byteLength,3072);assert.equal(Math.max(...indices),1023);
+assert.deepEqual([...indices.slice(0,6)],[0,1,2,0,2,3]);
 assert.equal(m.minY,70);assert.equal(m.maxY,86);
 const v=new DataView(m.buffer);
 assert.equal(v.getFloat32(0,true),0);assert.equal(v.getFloat32(4,true),70);
 assert.equal(v.getFloat32(16+8,true),4);
-assert.deepEqual(lodRuns(1,1,0,0,2,8),[[0,16*VERTICES_PER_CHUNK]]);
+assert.deepEqual(lodRuns(1,1,0,0,2,8),[[0,16*INDICES_PER_CHUNK]]);
 assert.deepEqual(lodRuns(0,0,0,0,3,8),[]);
 assert.deepEqual(lodRuns(1,1,0,0,2,8,(x,z)=>x===4&&z===4),[[96,15*96]]);
 assert.throws(()=>buildLodMesh({...tile(0,0),heights:[1]},()=>[]));

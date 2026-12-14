@@ -35,6 +35,8 @@ CHUNK_COORD_LIMIT = 1 << 21
 CHUNK_CACHE_MAX = 320
 CHUNK_CACHE: "OrderedDict[tuple, bytes]" = OrderedDict()
 ENTITY_CACHE: dict = {}
+LOD_CACHE_MAX = 512
+LOD_CACHE: OrderedDict = OrderedDict()
 CACHE_LOCK = threading.Lock()
 
 SOURCE_LOCK = threading.Lock()
@@ -81,6 +83,7 @@ def clear_caches() -> None:
     with CACHE_LOCK:
         CHUNK_CACHE.clear()
         ENTITY_CACHE.clear()
+        LOD_CACHE.clear()
 
 
 def cache_chunk(key: tuple, payload: bytes) -> None:
@@ -313,8 +316,19 @@ class Handler(BaseHTTPRequestHandler):
         if dim != 0 or any(t * 4 < -CHUNK_COORD_LIMIT or t * 4 + 3 > CHUNK_COORD_LIMIT for t in (tx, tz)):
             self._error(400, "tile LOD fuera de límite")
             return
-        self._send(200, json_bytes(source.lod_tile(tx, tz)),
-                   "application/json; charset=utf-8", gzip_ok=True, gzip_level=1)
+        key = (source.seed, tx, tz)
+        with CACHE_LOCK:
+            payload = LOD_CACHE.get(key)
+            if payload is not None:
+                LOD_CACHE.move_to_end(key)
+        if payload is None:
+            payload = json_bytes(source.lod_tile(tx, tz))
+            with CACHE_LOCK:
+                LOD_CACHE[key] = payload
+                LOD_CACHE.move_to_end(key)
+                while len(LOD_CACHE) > LOD_CACHE_MAX:
+                    LOD_CACHE.popitem(last=False)
+        self._send(200, payload, "application/json; charset=utf-8", gzip_ok=True, gzip_level=1)
 
     def _chunk(self, query: dict) -> None:
         source = get_source()

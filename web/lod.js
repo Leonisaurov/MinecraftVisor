@@ -1,5 +1,11 @@
 // One 64-block tile contains 4x4 chunks; each has 4x4 cells.
-export const VERTICES_PER_CHUNK=96;
+// Each cell has four vertices, six indices, and one flat material.
+export const INDICES_PER_CHUNK=96;
+export function lodIndices(){
+  const indices=new Uint16Array(16*INDICES_PER_CHUNK);
+  for(let i=0;i<256;i++)indices.set([4*i,4*i+1,4*i+2,4*i,4*i+2,4*i+3],i*6);
+  return indices;
+}
 export function lodRuns(tx,tz,cx,cz,near,far,hasFull=()=>false){
   const runs=[];let start=-1;
   for(let i=0;i<=16;i++){
@@ -7,14 +13,14 @@ export function lodRuns(tx,tz,cx,cz,near,far,hasFull=()=>false){
     const d=Math.max(Math.abs(x-cx),Math.abs(z-cz));
     const draw=i<16&&d>near&&d<=far&&!hasFull(x,z);
     if(draw&&start<0)start=i;
-    if(!draw&&start>=0){runs.push([start*VERTICES_PER_CHUNK,(i-start)*VERTICES_PER_CHUNK]);start=-1;}
+    if(!draw&&start>=0){runs.push([start*INDICES_PER_CHUNK,(i-start)*INDICES_PER_CHUNK]);start=-1;}
   }
   return runs;
 }
 export function buildLodMesh(tile,colors){
   if(tile.step!==4||tile.size!==64||tile.heights?.length!==289||tile.materials?.length!==256||
       !tile.heights.every(y=>Number.isFinite(y)&&y>=-64&&y<=320))throw Error('invalid LOD tile');
-  const buffer=new ArrayBuffer(16*VERTICES_PER_CHUNK*16),view=new DataView(buffer);
+  const buffer=new ArrayBuffer(256*4*16),view=new DataView(buffer);
   let n=0;
   const h=(x,z)=>tile.heights[x*17+z];
   for(let cx=0;cx<4;cx++)for(let cz=0;cz<4;cz++)
@@ -22,7 +28,7 @@ export function buildLodMesh(tile,colors){
       const x=cx*4+i,z=cz*4+j;
       const c=colors(tile.palette[tile.materials[x*16+z]])||[128,128,128];
       // Winding CCW when viewed from above; shared edge heights are identical.
-      const pts=[[x,z],[x,z+1],[x+1,z+1],[x,z],[x+1,z+1],[x+1,z]];
+      const pts=[[x,z],[x,z+1],[x+1,z+1],[x+1,z]];
       const shade=Math.max(.72,Math.min(1.08,1+((h(x,z)-h(x+1,z))+(h(x,z)-h(x,z+1)))*.025));
       for(const [a,b] of pts){
         view.setFloat32(n,a*4,true);view.setFloat32(n+4,h(a,b),true);view.setFloat32(n+8,b*4,true);
@@ -72,7 +78,7 @@ export class LodStream {
       for(const k of this.renderer.lodTiles.keys())if(!this.wanted.has(k))this.renderer.removeLodTile(k);
       for(const k of this.failed.keys())if(!this.wanted.has(k))this.failed.delete(k);
     }
-    if(!nearReady)return;
+    if(!nearReady||this.renderer.lodTiles.size===this.wanted.size)return;
     for(const t of this.order){
       if(this.pending.size>=2)break;
       if(this.renderer.lodTiles.has(t.key)||this.pending.has(t.key)||(this.failed.get(t.key)||0)>performance.now())continue;

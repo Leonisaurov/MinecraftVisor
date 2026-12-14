@@ -136,3 +136,24 @@ const culled5 = r5.render(camera5,{far:256,sectionCull:true,force:true});
 if (base5.submittedQuads !== 9 || culled5.submittedQuads !== 2) throw Error('section frustum failed: '+JSON.stringify({base5,culled5}));
 if (culled5.drawCalls !== 2) throw Error('draw accounting failed');
 console.log('OK renderer: section frustum 9 -> 2 quads, same visible ground');
+
+// Indexed distant terrain shares a single EBO and excludes full-res chunks.
+const rrLOD=new Renderer(canvas,null);
+rrLOD.setAtlas({width:1280,height:420},{cols:64,tile:16,pad:2,pitch:20,width:1280,height:420});
+const makeTile=(tx,tz)=>({tx,tz,step:4,size:64,approximate:true,heights:Array(289).fill(65),materials:Array(256).fill(1),palette:{1:'minecraft:grass_block'}});
+rrLOD.setLodTile(makeTile(0,-2),()=>[100,150,60]);
+rrLOD.setLodTile(makeTile(-1,-2),()=>[100,150,60]);
+if(rrLOD.lodStats().bytes!==2*16384+3072)throw Error('shared EBO accounting');
+const lodCam={x:8,y:90,z:8,yaw:0,pitch:-.1};
+calls.length=0;
+const lodInfo=rrLOD.render(lodCam,{far:300,nearRadius:2,lodRadius:16,force:true});
+if(!lodInfo.lodTriangles||!lodInfo.lodDraws)throw Error('LOD renderer failed to submit indexed terrain');
+const baselineTriangles=lodInfo.lodTriangles;
+// Cover all distant coordinates with known empty full-resolution entries.
+for(let x=-4;x<4;x++)for(let z=-8;z<-4;z++)
+  rrLOD.setChunk(x+','+z,x,z,null,null,-64,320,new Uint8Array(24));
+const covered=rrLOD.render(lodCam,{far:300,nearRadius:2,lodRadius:16,force:true});
+if(covered.lodTriangles!==0||baselineTriangles<=0)throw Error('LOD overlapping full-res');
+rrLOD.clear();
+if(rrLOD.lodStats().bytes!==0||rrLOD.lodTiles.size!==0)throw Error('LOD GPU lifecycle');
+console.log('OK renderer: shared indexed LOD, full-resolution exclusion, GPU lifecycle');
