@@ -258,3 +258,34 @@ jobs:
         with:
           name: visor-browser-evidence
           path: evidence/
+  world:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      MCVISOR_READER: amulet
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - run: |
+          python -m pip install numpy pillow playwright amulet-leveldb==1.1.1
+          python -m playwright install --with-deps chromium
+      - uses: actions/checkout@v4
+        with:
+          repository: microsoft/minecraft-samples
+          ref: 5e04b6f719c316b0611f569af0cab7d6e9a2fb26
+          path: reference-samples
+          sparse-checkout: |
+            parkour_sample_world
+            LICENSE
+          persist-credentials: false
+      - name: Read and render Microsoft Parkour reference
+        run: |
+          mkdir -p world-evidence
+          PYTHONPATH=. python tests/world_reference.py reference-samples/parkour_sample_world/SampleParkourWorld.mcworld world-evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: visor-world-reference
+          path: world-evidence/

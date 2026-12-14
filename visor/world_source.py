@@ -15,6 +15,8 @@ import struct
 import sys
 import tempfile
 import zipfile
+import stat
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .subchunk_wire import serialize_storages
@@ -46,12 +48,21 @@ def ensure_editor_import() -> None:
     )
 
 
-ensure_editor_import()
-
-from mcbe_edit.chunk import _get_index, parse_subchunk, subchunk_key  # noqa: E402
-from mcbe_edit.leveldat import read_leveldat  # noqa: E402
-from mcbe_edit.leveldb import open_readonly  # noqa: E402
-from mcbe_edit.nbt import parse_nbt_sequence, tag_to_python  # noqa: E402
+# Prefer the existing reader. A standalone fallback can be selected explicitly
+# for conformance tests or when the sibling repository is unavailable.
+try:
+    if os.environ.get("MCVISOR_READER") == "amulet":
+        raise ImportError("forced alternate reader")
+    ensure_editor_import()
+    from mcbe_edit.chunk import _get_index, parse_subchunk, subchunk_key
+    from mcbe_edit.leveldat import read_leveldat
+    from mcbe_edit.leveldb import open_readonly
+    from mcbe_edit.nbt import parse_nbt_sequence, tag_to_python
+    READER = "mcbe_edit"
+except (ImportError, RuntimeError):
+    from .bedrock_reader import (_get_index, parse_subchunk, subchunk_key,
+        read_leveldat, open_readonly, parse_nbt_sequence, tag_to_python)
+    READER = "amulet-snapshot"
 
 DIM_NAMES = {0: "Overworld", 1: "Nether", 2: "End"}
 SUBCHUNK_Y_RANGE = range(-4, 20)  # cubre Overworld (-64..319), Nether y End
@@ -64,19 +75,24 @@ class WorldSource:
 
     def __init__(self, path: str) -> None:
         self._temp_dir: Optional[str] = None
-        self.path = self._resolve_dir(path)
         self._closed = False
-        self.db = open_readonly(os.path.join(self.path, "db"),
-                                verify_checksums=False)
-        _header, root = read_leveldat(os.path.join(self.path, "level.dat"))
-        self.name = self._read_name(root)
-        self.spawn = self._spawn_from_leveldat(root)
-        seed_tag = root.get("RandomSeed")
-        self.seed = tag_to_python(seed_tag) if seed_tag is not None else None
-        self.version = self._version_from_leveldat(root)
-        self.chunks: Dict[int, Set[Tuple[int, int]]] = {0: set(), 1: set(), 2: set()}
-        self._index_chunks()
-        self.spawn = self._resolve_spawn(self.spawn)
+        self.db = None
+        try:
+            self.path = self._resolve_dir(path)
+            self.db = open_readonly(os.path.join(self.path, "db"),
+                                    verify_checksums=False)
+            _header, root = read_leveldat(os.path.join(self.path, "level.dat"))
+            self.name = self._read_name(root)
+            self.spawn = self._spawn_from_leveldat(root)
+            seed_tag = root.get("RandomSeed")
+            self.seed = tag_to_python(seed_tag) if seed_tag is not None else None
+            self.version = self._version_from_leveldat(root)
+            self.chunks: Dict[int, Set[Tuple[int, int]]] = {0: set(), 1: set(), 2: set()}
+            self._index_chunks()
+            self.spawn = self._resolve_spawn(self.spawn)
+        except Exception:
+            self.close()
+            raise
 
     # ---------------------------------------------------------------- setup
     def _resolve_dir(self, path: str) -> str:
@@ -85,12 +101,23 @@ class WorldSource:
             tmp = tempfile.mkdtemp(prefix="mcbe_visor_")
             try:
                 with zipfile.ZipFile(p) as zf:
+                    infos = zf.infolist()
+                    if len(infos) > 100000 or sum(i.file_size for i in infos) > 8 * 1024**3:
+                        raise ValueError("archivo de mundo demasiado grande")
+                    for info in infos:
+                        name = PurePosixPath(info.filename)
+                        if (name.is_absolute() or ".." in name.parts or "\\" in info.filename
+                                or stat.S_ISLNK(info.external_attr >> 16)):
+                            raise ValueError("ruta no segura en mcworld")
                     zf.extractall(tmp)
             except Exception:
                 shutil.rmtree(tmp, ignore_errors=True)
                 raise
             self._temp_dir = tmp
             p = tmp
+            if not os.path.isfile(os.path.join(p,'level.dat')):
+                roots = [f.parent for f in Path(tmp).rglob('level.dat') if (f.parent/'db'/'CURRENT').is_file()]
+                if len(roots) == 1: p = str(roots[0])
         if not os.path.isdir(p):
             raise ValueError(f"no existe el directorio del mundo: {p}")
         if not os.path.isfile(os.path.join(p, "level.dat")):
@@ -219,6 +246,7 @@ class WorldSource:
             })
         return {
             "mode": "world",
+            "reader": READER,
             "world": self.name,
             "path": self.path,
             "seed": self.seed,
@@ -232,20 +260,26 @@ class WorldSource:
 
     def chunk(self, cx: int, cz: int, dim: int = 0) -> Optional[Dict[str, Any]]:
         sections: List[Dict[str, Any]] = []
+        decode_errors = []
         for cy in SUBCHUNK_Y_RANGE:
             raw = self.db.get(subchunk_key(cx, cz, cy, dim))
             if not raw:
                 continue
             try:
                 parsed = parse_subchunk(raw)
-            except Exception:  # subchunk corrupto: se omite, el resto sigue
-                continue
-            section = serialize_storages(cy, parsed.get("storages", []), tag_to_python)
-            if section is not None:
-                sections.append(section)
-        if not sections:
+                if parsed.get("cy") is not None and parsed["cy"] != cy:
+                    raise ValueError("subchunk Y does not match DB key")
+                section = serialize_storages(cy, parsed.get("storages", []), tag_to_python)
+                if section is not None:
+                    sections.append(section)
+            except Exception as e:
+                decode_errors.append({"cy":cy,"error":str(e)[:200]})
+        if not sections and not decode_errors:
             return None
-        return {"x": cx, "z": cz, "dim": dim, "sections": sections}
+        result = {"x": cx, "z": cz, "dim": dim, "sections": sections}
+        if decode_errors:
+            result["decode_errors"] = decode_errors
+        return result
 
     def entities(self, dim: Optional[int] = None) -> List[Dict[str, Any]]:
         """Actores reales guardados en la db (animales, mobs, ítems...)."""

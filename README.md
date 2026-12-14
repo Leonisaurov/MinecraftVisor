@@ -274,3 +274,14 @@ python tools/build_animations.py --pack /ruta/resource_pack --atlas-map web/asse
 Activa «Texturas animadas» en los ajustes. El visor respeta el orden y duración de fotogramas, e interpola a 20 Hz cuando `blend_frames` está habilitado. No vuelve a mallar el terreno; actualiza solo los tiles y sus dos mipmaps. El importador informa de entradas sin imagen o sin correspondencia inequívoca en el atlas. No incluye los fotogramas vanilla que no estaban en el ZIP. Usa el pack del que se construyó el atlas; variantes complejas y animaciones de entidades no están cubiertas.
 
 Referencia: [Microsoft Learn: Create an Animated Block Texture](https://learn.microsoft.com/en-us/minecraft/creator/documents/createanimatedblocktexture).
+
+### Lector alternativo de mundos guardados
+
+Si no está disponible MinecraftBedrockEditor, se puede usar el backend opcional Amulet-LevelDB con el decodificador NBT/subchunk propio. En Linux x86-64, la CI prueba Python 3.14 y `amulet-leveldb==1.1.1`:
+
+```sh
+python3.14 -m pip install numpy amulet-leveldb==1.1.1
+MCVISOR_READER=amulet python3.14 -m visor.server --world /ruta/mundo.mcworld
+```
+
+El backend alternativo copia el directorio `db` a un temporal antes de abrirlo con la biblioteca nativa; requiere espacio adicional y que el juego/servidor haya cerrado el mundo para obtener una instantánea coherente. No abre el original para escritura. Subchunks persistentes v8/v9, múltiples capas, level.dat y actores NBT little-endian. Versiones anteriores y paletas runtime se reportan como no soportadas; no se declara compatibilidad total. El modo seed sigue sin requerir esta biblioteca. La CI usa [Parkour Sample World de Microsoft](https://github.com/microsoft/minecraft-samples/tree/5e04b6f719c316b0611f569af0cab7d6e9a2fb26/parkour_sample_world) como referencia externa, sin incorporar sus datos al repositorio.
