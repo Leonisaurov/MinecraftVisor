@@ -150,76 +150,78 @@ class SeedSource:
         biome = np.select(conditions, choices, default=B["plains"]).astype(np.int32)
         return height, biome
 
-    def lod_tile(self, tx: int, tz: int):
-        """Approximate surface only; exact procedural column function, no voxels."""
+    def _tree_placements(self, xs, zs, heights, biomes):
+        """Same deterministic vegetation decisions for full and distant terrain."""
         np = self.np
-        xs = tx * 64 + np.arange(17, dtype=np.float64) * 4
-        zs = tz * 64 + np.arange(17, dtype=np.float64) * 4
-        h, _ = self._column_grid(xs, zs)
-        hc, bc = self._column_grid(xs[:-1] + 2, zs[:-1] + 2)
+        TX, TZ = np.meshgrid(xs, zs, indexing="ij", sparse=True)
+        chance = np.asarray([TREE_CHANCE.get(i, 0) for i in range(len(BIOMES))])[biomes]
+        rolls = rand01_np(self.seed, TX, 7, TZ, 200)
+        eligible = ((TX % 16 >= 2) & (TX % 16 < 14) &
+                    (TZ % 16 >= 2) & (TZ % 16 < 14) &
+                    (heights > SEA_LEVEL) & (chance > 0) &
+                    (rolls <= 1.0 / np.maximum(chance, 1)))
+        for lx, lz in np.argwhere(eligible):
+            x,z = int(lx),int(lz)
+            h,biome = int(heights[x,z]),int(biomes[x,z])
+            wx,wz = int(xs[x]),int(zs[z])
+            if biome == B["desert"]:
+                yield x,z,h+1,2+int(rand01(self.seed,wx,8,wz,201)*3),CACTUS,AIR
+            else:
+                kind = TREE_KIND.get(biome)
+                if biome == B["mountains"] or not kind:
+                    continue
+                _,log_id,leaves_id = kind
+                yield x,z,h+1,4+int(rand01(self.seed,wx,9,wz,202)*3),log_id,leaves_id
+
+    def lod_tile(self, tx: int, tz: int):
+        """Approximate surface and simplified deterministic vegetation, no voxels."""
+        np = self.np
+        xs = tx * 64 + np.arange(65)
+        zs = tz * 64 + np.arange(65)
+        h, biomes = self._column_grid(xs, zs)
+        hc, bc = h[2:64:4,2:64:4], biomes[2:64:4,2:64:4]
         material = np.where(hc < SEA_LEVEL, WATER, np.asarray(TOP)[bc])
+        features = list(self._tree_placements(xs[:-1],zs[:-1],h[:-1,:-1],biomes[:-1,:-1]))
+        ids=set(np.unique(material).tolist())
+        for _,_,_,_,log,leaves in features:
+            ids.update((log,leaves))
         return {"tx": tx, "tz": tz, "step": 4, "size": 64,
-                "heights": (np.maximum(h, SEA_LEVEL) + 1).ravel().tolist(),
+                "heights": (np.maximum(h[::4,::4], SEA_LEVEL) + 1).ravel().tolist(),
                 "materials": material.ravel().tolist(),
-                "palette": {str(i): NAMES[i] for i in np.unique(material).tolist()},
-                "approximate": True}
+                "palette": {str(i): NAMES[i] for i in sorted(ids)},
+                "features": features, "approximate": True}
 
     # ------------------------------------------------------------ features
-    def _features(self, cx: int, cz: int, heights, biomes,
-                  vol) -> None:
+    def _features(self, cx: int, cz: int, heights, biomes, vol) -> None:
         np = self.np
         s = self.seed
-        # decisiones de árbol/vegetación en bloque (mismo hash, vectorizado)
-        xs = np.arange(2, 14) + cx * 16
-        zs = np.arange(2, 14) + cz * 16
-        TX, TZ = np.meshgrid(xs, zs, indexing="ij", sparse=True)
-        treeRoll = rand01_np(s, TX, 7, TZ, 200)
         xs16 = np.arange(16) + cx * 16
         zs16 = np.arange(16) + cz * 16
         VX, VZ = np.meshgrid(xs16, zs16, indexing="ij", sparse=True)
         vegRoll = rand01_np(s, VX, 11, VZ, 210)
-        for lx in range(2, 14):
-            for lz in range(2, 14):
-                h = int(heights[lx, lz])
-                biome = int(biomes[lx, lz])
-                if h <= SEA_LEVEL or biome in (B["ocean"], B["deep_ocean"]):
-                    continue
-                chance = TREE_CHANCE.get(biome)
-                wx, wz = cx * 16 + lx, cz * 16 + lz
-                if not chance or treeRoll[lx - 2, lz - 2] > 1.0 / chance:
-                    continue
-                if biome == B["desert"]:
-                    trunk = 2 + int(rand01(s, wx, 8, wz, 201) * 3)
-                    for i in range(trunk):
-                        y = h + 1 + i
-                        if Y_MIN <= y <= Y_MAX:
-                            vol[lx, y - Y_MIN, lz] = CACTUS
-                    continue
-                kind = TREE_KIND.get(biome)
-                if biome == B["mountains"] or not kind:
-                    continue
-                _name, log_id, leaves_id = kind
-                trunk = 4 + int(rand01(s, wx, 9, wz, 202) * 3)
-                for i in range(trunk):
-                    y = h + 1 + i
-                    if Y_MIN <= y <= Y_MAX:
-                        vol[lx, y - Y_MIN, lz] = log_id
-                top = h + trunk
-                for dy in range(-2, 2):
-                    radius = 2 if dy < 0 else 1
-                    for dx in range(-radius, radius + 1):
-                        for dz in range(-radius, radius + 1):
-                            if dx == 0 and dz == 0 and dy < 1:
-                                continue
-                            if abs(dx) == radius and abs(dz) == radius:
-                                continue
-                            x, z = lx + dx, lz + dz
-                            y = top + dy
-                            if 0 <= x < 16 and 0 <= z < 16 and Y_MIN <= y <= Y_MAX:
-                                if vol[x, y - Y_MIN, z] == AIR:
-                                    vol[x, y - Y_MIN, z] = leaves_id
-                if Y_MIN <= h <= Y_MAX:
-                    vol[lx, h - Y_MIN, lz] = DIRT
+        for lx,lz,y0,trunk,log_id,leaves_id in self._tree_placements(xs16,zs16,heights,biomes):
+            for i in range(trunk):
+                y = y0+i
+                if Y_MIN <= y <= Y_MAX:
+                    vol[lx,y-Y_MIN,lz] = log_id
+            if leaves_id == AIR:
+                continue
+            h = y0-1
+            top = h+trunk
+            for dy in range(-2,2):
+                radius = 2 if dy < 0 else 1
+                for dx in range(-radius,radius+1):
+                    for dz in range(-radius,radius+1):
+                        if dx == 0 and dz == 0 and dy < 1:
+                            continue
+                        if abs(dx) == radius and abs(dz) == radius:
+                            continue
+                        x,z,y = lx+dx,lz+dz,top+dy
+                        if 0 <= x < 16 and 0 <= z < 16 and Y_MIN <= y <= Y_MAX:
+                            if vol[x,y-Y_MIN,z] == AIR:
+                                vol[x,y-Y_MIN,z] = leaves_id
+            if Y_MIN <= h <= Y_MAX:
+                vol[lx,h-Y_MIN,lz] = DIRT
         # vegetación baja
         for lx in range(16):
             for lz in range(16):

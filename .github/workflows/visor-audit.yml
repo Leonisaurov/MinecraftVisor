@@ -162,7 +162,15 @@ jobs:
                   (out/"lod-on.png").write_bytes(base64.b64decode(page.evaluate("__visor.capture()").split(",",1)[1]))
                   page.screenshot(path=str(out/"lod-on-ui.png"))
                   assert after["meshes"] == before["meshes"] and after["mesh"]["vertices"] == before["mesh"]["vertices"], (before,after)
-                  assert after["lod"]["bytes"] < 10*1024*1024 and after["lod"]["errors"]==0
+                  assert after["lod"]["bytes"] < 12*1024*1024 and after["lod"]["errors"]==0
+                  assert after["lod"]["features"]>0 and after["render"]["lodVegetationTriangles"]>0 and after["render"]["lodSkirtTriangles"]>0
+                  bare=page.evaluate("""() => {
+                    const s=__visor.state,r=s.renderer,prev=r.resScale;r.resScale=1;
+                    r.render(s.cam,{far:s.lodRadius*16+40,nearFar:s.radius*16+40,nearRadius:s.radius,lodRadius:s.lodRadius,
+                      fov:s.fov,fog:s.fog,maxChunks:s.maxChunks,force:true,lodVegetation:false,lodSkirts:false});
+                    const img=r.canvas.toDataURL("image/png");r.resScale=prev;return img;
+                  }""")
+                  (out/"lod-bare.png").write_bytes(base64.b64decode(bare.split(",",1)[1]))
                   page.evaluate("""() => {
                     const el=document.getElementById('lod-distance');el.value='0';el.dispatchEvent(new Event('change'));
                   }""")

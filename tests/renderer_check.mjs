@@ -143,7 +143,7 @@ rrLOD.setAtlas({width:1280,height:420},{cols:64,tile:16,pad:2,pitch:20,width:128
 const makeTile=(tx,tz)=>({tx,tz,step:4,size:64,approximate:true,heights:Array(289).fill(65),materials:Array(256).fill(1),palette:{1:'minecraft:grass_block'}});
 rrLOD.setLodTile(makeTile(0,-2),()=>[100,150,60]);
 rrLOD.setLodTile(makeTile(-1,-2),()=>[100,150,60]);
-if(rrLOD.lodStats().bytes!==2*16384+3072)throw Error('shared EBO accounting');
+if(rrLOD.lodStats().bytes!==2*24576+6144)throw Error('shared EBO accounting');
 const lodCam={x:8,y:90,z:8,yaw:0,pitch:-.1};
 calls.length=0;
 const lodInfo=rrLOD.render(lodCam,{far:300,nearRadius:2,lodRadius:16,force:true});

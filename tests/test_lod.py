@@ -22,3 +22,35 @@ class TestLOD(unittest.TestCase):
         s=SeedSource(123)
         s._generate=lambda *args: self.fail('LOD must not generate voxel volumes')
         self.assertTrue(s.lod_tile(2,-2)['approximate'])
+
+    def test_features_match_full_voxel_trunks(self):
+        import base64,struct
+        from test_seed_source import get_index
+        from visor.seed_source import NAMES
+        s=SeedSource(123456789)
+        tile=s.lod_tile(0,0)
+        self.assertGreater(len(tile["features"]),0)
+        expected={(x,z):(y,h,NAMES[log]) for x,z,y,h,log,leaf in tile["features"]}
+        for cx in range(4):
+            for cz in range(4):
+                h,_=s._columns(cx,cz)
+                chunk=s.chunk(cx,cz)
+                secs={q["cy"]:q for q in chunk["sections"]}
+                def block(x,y,z):
+                    q=secs.get(y//16)
+                    if q is None:return "minecraft:air"
+                    raw=base64.b64decode(q["words"])
+                    words=struct.unpack("<"+"I"*(len(raw)//4),raw)
+                    idx=get_index(words,q["bits"],x*256+z*16+y%16) if q["bits"] else 0
+                    return q["palette"][idx]["name"]
+                for x in range(16):
+                    for z in range(16):
+                        y=int(h[x,z])+1
+                        name=block(x,y,z)
+                        pos=(cx*16+x,cz*16+z)
+                        if pos in expected:
+                            ey,height,log=expected[pos]
+                            self.assertEqual(y,ey)
+                            for dy in range(height):self.assertEqual(block(x,y+dy,z),log)
+                        else:
+                            self.assertFalse(name.endswith("_log") or name=="minecraft:cactus",(pos,name))

@@ -1,10 +1,48 @@
 // One 64-block tile contains 4x4 chunks; each has 4x4 cells.
 // Each cell has four vertices, six indices, and one flat material.
 export const INDICES_PER_CHUNK=96;
+const SURFACE_INDICES=16*INDICES_PER_CHUNK, SURFACE_VERTICES=1024;
+const EDGE_INDICES=24, SKIRT_DEPTH=8;
+// Each chunk contributes 4 sides of 4 segments. The top vertices already
+// belong to the surface; add only two lower vertices per segment.
+function* edgeSegments(){
+  for(let chunk=0;chunk<16;chunk++)for(let side=0;side<4;side++)for(let k=0;k<4;k++){
+    const i=side===0?0:side===1?3:k,j=side===2?0:side===3?3:k;
+    const cell=(chunk*16+i*4+j)*4;
+    const pair=[[0,1],[3,2],[0,3],[1,2]][side];
+    yield [cell+pair[0],cell+pair[1]];
+  }
+}
 export function lodIndices(){
-  const indices=new Uint16Array(16*INDICES_PER_CHUNK);
+  const indices=new Uint16Array(SURFACE_INDICES+16*4*EDGE_INDICES);
   for(let i=0;i<256;i++)indices.set([4*i,4*i+1,4*i+2,4*i,4*i+2,4*i+3],i*6);
+  let i=0;
+  for(const [a,b] of edgeSegments()){
+    const c=SURFACE_VERTICES+2*i,d=c+1;
+    indices.set([a,b,d,a,d,c],SURFACE_INDICES+i*6);i++;
+  }
   return indices;
+}
+export function lodSkirtRuns(tx,tz,cx,cz,near,far,hasFull=()=>false){
+  const runs=[],distance=(x,z)=>Math.max(Math.abs(x-cx),Math.abs(z-cz));
+  for(let chunk=0;chunk<16;chunk++){
+    const x=tx*4+(chunk>>2),z=tz*4+(chunk&3),d=distance(x,z);
+    if(d<=near||d>far||hasFull(x,z))continue;
+    for(let side=0;side<4;side++){
+      const nx=x+(side===0?-1:side===1?1:0),nz=z+(side===2?-1:side===3?1:0);
+      if(distance(nx,nz)>near&&!hasFull(nx,nz))continue;
+      const start=SURFACE_INDICES+(chunk*4+side)*EDGE_INDICES;
+      const last=runs.at(-1);
+      if(last&&last[0]+last[1]===start)last[1]+=EDGE_INDICES;
+      else runs.push([start,EDGE_INDICES]);
+    }
+  }
+  return runs;
+}
+export function lodMask(runs){
+  let mask=0;
+  for(const [start,count] of runs)for(let i=start/INDICES_PER_CHUNK;i<(start+count)/INDICES_PER_CHUNK;i++)mask|=1<<i;
+  return mask>>>0;
 }
 export function lodRuns(tx,tz,cx,cz,near,far,hasFull=()=>false){
   const runs=[];let start=-1;
@@ -20,7 +58,7 @@ export function lodRuns(tx,tz,cx,cz,near,far,hasFull=()=>false){
 export function buildLodMesh(tile,colors){
   if(tile.step!==4||tile.size!==64||tile.heights?.length!==289||tile.materials?.length!==256||
       !tile.heights.every(y=>Number.isFinite(y)&&y>=-64&&y<=320))throw Error('invalid LOD tile');
-  const buffer=new ArrayBuffer(256*4*16),view=new DataView(buffer);
+  const buffer=new ArrayBuffer((SURFACE_VERTICES+512)*16),view=new DataView(buffer);
   let n=0;
   const h=(x,z)=>tile.heights[x*17+z];
   for(let cx=0;cx<4;cx++)for(let cz=0;cz<4;cz++)
@@ -36,7 +74,53 @@ export function buildLodMesh(tile,colors){
         view.setUint8(n+15,255);n+=16;
       }
     }
-  return {buffer,minY:Math.min(...tile.heights),maxY:Math.max(...tile.heights)};
+  const bytes=new Uint8Array(buffer);
+  for(const pair of edgeSegments())for(const index of pair){
+    bytes.set(bytes.subarray(index*16,index*16+16),n);
+    view.setFloat32(n+4,view.getFloat32(n+4,true)-SKIRT_DEPTH,true);
+    for(let k=0;k<3;k++)view.setUint8(n+12+k,Math.round(view.getUint8(n+12+k)*.82));
+    n+=16;
+  }
+  return {buffer,minY:Math.min(...tile.heights)-SKIRT_DEPTH,maxY:Math.max(...tile.heights)};
+}
+// Shared unit cube, position plus face shading. Instanced boxes are a
+// simplified silhouette, not a replacement for the full leaf geometry.
+export function lodCube(){
+  const faces=[
+    [[[0,0,0],[0,0,1],[0,1,1],[0,1,0]],.72],
+    [[[1,0,0],[1,1,0],[1,1,1],[1,0,1]],.8],
+    [[[0,0,0],[1,0,0],[1,0,1],[0,0,1]],.58],
+    [[[0,1,0],[0,1,1],[1,1,1],[1,1,0]],1],
+    [[[0,0,0],[0,1,0],[1,1,0],[1,0,0]],.86],
+    [[[0,0,1],[1,0,1],[1,1,1],[0,1,1]],.76],
+  ];
+  return new Float32Array(faces.flatMap(([p,shade])=>[0,1,2,0,2,3].flatMap(i=>[...p[i],shade])));
+}
+export function buildLodVegetation(tile,colors){
+  const features=tile.features||[];
+  if(!Array.isArray(features)||features.length>4096)throw Error('invalid LOD features');
+  const count=features.reduce((n,f)=>n+(f[5]?3:1),0);
+  const buffer=new ArrayBuffer(count*20),v=new DataView(buffer);
+  let offset=0,maxY=-Infinity;
+  function box(x,y,z,w,h,d,chunk,color){
+    v.setFloat32(offset,x,true);v.setFloat32(offset+4,y,true);v.setFloat32(offset+8,z,true);
+    [w,h,d,chunk,...color.map(c=>Math.round(Math.max(0,Math.min(255,c)))),255]
+      .forEach((val,i)=>v.setUint8(offset+12+i,val));
+    maxY=Math.max(maxY,y+h);offset+=20;
+  }
+  for(const f of features){
+    if(!Array.isArray(f)||f.length!==6||!f.every(Number.isInteger))throw Error('invalid LOD feature');
+    const [x,z,y,h,log,leaf]=f;
+    if(x<2||x>61||z<2||z>61||x%16<2||x%16>13||z%16<2||z%16>13||y<0||y>320||h<2||h>6)throw Error('LOD feature out of bounds');
+    const chunk=(x>>4)*4+(z>>4);
+    box(x,y,z,1,h,1,chunk,colors(tile.palette[log])||[90,70,50]);
+    if(leaf){
+      const c=colors(tile.palette[leaf])||[50,100,35];
+      box(x-2,y+h-3,z-2,5,2,5,chunk,c);
+      box(x-1,y+h-1,z-1,3,2,3,chunk,c);
+    }
+  }
+  return {buffer,count,features:features.length,maxY};
 }
 export function atlasColors(image,meta,appearance){
   const canvas=document.createElement('canvas');canvas.width=image.width;canvas.height=image.height;
