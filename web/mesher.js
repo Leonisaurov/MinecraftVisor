@@ -24,6 +24,8 @@ const halos = new Map(); // perimeter data from other workers, immutable per wor
 const empty = new Set(); // known empty columns satisfy waiting neighbors
 const dirty = new Set();
 let dirtyTimer = null;
+let dirtySince = 0;
+const DIRTY_QUIET_MS=60, DIRTY_MAX_MS=180;
 function current(key, request) { return active.get(key) === request && request.gen === gen; }
 function scheduleNeighbors(cx, cz, dim) {
   // Includes diagonals because ambient occlusion samples corner neighbors.
@@ -32,17 +34,24 @@ function scheduleNeighbors(cx, cz, dim) {
     const key=chunkKey(dim,cx+dx,cz+dz), req=active.get(key);
     if(req?.meshed && chunks.has(key)) dirty.add(key);
   }
-  if(dirty.size && dirtyTimer===null) dirtyTimer=setTimeout(flushDirty,25);
+  if(!dirty.size) return;
+  const now=performance.now();
+  if(!dirtySince) dirtySince=now;
+  // Debounce arrivals, but never postpone a dirty batch indefinitely.
+  const delay=Math.max(0,Math.min(DIRTY_QUIET_MS,DIRTY_MAX_MS-(now-dirtySince)));
+  if(dirtyTimer!==null) clearTimeout(dirtyTimer);
+  dirtyTimer=setTimeout(flushDirty,delay);
 }
 function flushDirty() {
   dirtyTimer=null;
   // One remesh per task lets streaming/network events interleave.
   const key=dirty.values().next().value;
-  if(key===undefined) return;
+  if(key===undefined) {dirtySince=0;return;}
   dirty.delete(key);
   const req=active.get(key), ch=chunks.get(key);
   if(req?.meshed && ch && current(key,req)) meshChunk(ch,req.gen,req.id,true);
   if(dirty.size) dirtyTimer=setTimeout(flushDirty,0);
+  else dirtySince=0;
 }
 function trimChunks() {
   // Never evict data underneath an active mesh; it would invalidate border AO
@@ -2169,6 +2178,7 @@ function emitRequested(ch, request) {
   const key=chunkKey(ch.dim,ch.cx,ch.cz);
   if(!current(key,request)) return;
   request.meshed=true;
+  dirty.delete(key);
   meshChunk(ch,request.gen,request.id);
 }
 
@@ -2395,7 +2405,7 @@ function removeRequest(key,request) {
 function clearRequests(nextGen) {
   for(const [key,req] of active) removeRequest(key,req);
   if(dirtyTimer!==null) clearTimeout(dirtyTimer);
-  dirtyTimer=null; dirty.clear(); chunks.clear(); empty.clear(); halos.clear();
+  dirtyTimer=null; dirtySince=0; dirty.clear(); chunks.clear(); empty.clear(); halos.clear();
   gen=nextGen;
 }
 

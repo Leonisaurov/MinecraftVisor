@@ -682,6 +682,22 @@ for(let i=0;i<sv.length;i+=3){
   if(x>=13&&x<=14&&z>=13&&z<=14)ok(x<=13.5&&y<=.5,'inverted stair water remains in free lower half');
 }
 send({type:'clear',gen:6});
+// Two neighboring arrivals in the same burst should repair the center once.
+chunkPayload={sections:[section(0,[B('air'),B('stone')],[[15,0,15,1]])]};
+send({type:'load',cx:110,cz:0,dim:0,key:'0:110,0',gen:6,requestId:401});
+ok((await nextMsg()).solid.quads===6,'center initially exposes both faces');
+chunkPayload={sections:[section(0,[B('air'),B('stone')],[[0,0,15,1]])]};
+send({type:'load',cx:111,cz:0,dim:0,key:'0:111,0',gen:6,requestId:402});
+await nextMsg();
+chunkPayload={sections:[section(0,[B('air'),B('stone')],[[15,0,0,1]])]};
+send({type:'load',cx:110,cz:1,dim:0,key:'0:110,1',gen:6,requestId:403});
+await nextMsg();
+let burst=await rawMsg();
+while(burst.key!=='0:110,0') burst=await rawMsg();
+ok(burst.remesh&&burst.solid.quads===4,'coalesced remesh removes both internal faces');
+await new Promise(r=>setTimeout(r,220));
+ok(!inbox.some(m=>m.key==='0:110,0'&&m.remesh),'no redundant center repair after burst');
+send({type:'clear',gen:7});
 
 // ---------------------------------------------------------------- resultado
 if (fails.length) {

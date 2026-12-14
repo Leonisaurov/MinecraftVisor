@@ -23,6 +23,8 @@ const state = {
   nextRequest: 0,
   streamCancelled: 0,
   streamRemeshed: 0,
+  streamRemeshGenerated: 0,
+  streamSkippedUploads: 0,
   streamHaloBytes: 0,
   streamHalos: 0,
   inflight: 0,
@@ -297,6 +299,7 @@ function resetChunks() {
   state.pending.clear();
   state.requests.clear();
   state.streamCancelled = state.streamRemeshed = state.streamHaloBytes = state.streamHalos = 0;
+  state.streamRemeshGenerated = state.streamSkippedUploads = 0;
   state.queued.clear();
   state.inflight = 0;
   state.uploadQueue.length = 0;
@@ -335,7 +338,12 @@ function onWorkerMessage(msg) {
     releaseSlot();
     state.queued.delete(msg.key);
     if (!state.renderer) return;
-    state.uploadQueue.push(msg);
+    if(msg.remesh) state.streamRemeshGenerated++;
+    // Keep the newest geometry for a coordinate if its previous upload has
+    // not happened yet. Initial loads retain their original queue position.
+    const old=state.uploadQueue.findIndex(m=>m.key===msg.key&&m.requestId===msg.requestId);
+    if(old>=0) {state.uploadQueue[old]=msg;state.streamSkippedUploads++;}
+    else state.uploadQueue.push(msg);
     state.scanT = 0;
   } else if (msg.type === 'queued') {
     state.queued.add(msg.key);
@@ -1273,7 +1281,7 @@ window.__visor = {
       total: state.lastInfo ? state.lastInfo.total : null,
       chunks: state.chunks.size,
       pending: state.pending.size,
-      stream: {cancelled:state.streamCancelled,remeshed:state.streamRemeshed,halos:state.streamHalos,haloWordBytes:state.streamHaloBytes,inflight:state.inflight,uploads:state.uploadQueue.length},
+      stream: {cancelled:state.streamCancelled,remeshed:state.streamRemeshed,remeshGenerated:state.streamRemeshGenerated,skippedUploads:state.streamSkippedUploads,halos:state.streamHalos,haloWordBytes:state.streamHaloBytes,inflight:state.inflight,uploads:state.uploadQueue.length},
       meshes: state.renderer ? state.renderer.chunks.size : 0,
       mesh: state.renderer ? state.renderer.meshStats() : null,
       render: state.lastInfo,
